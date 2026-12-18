@@ -1,0 +1,875 @@
+#!/usr/bin/env python3
+"""cbox -- distrobox-ish boxes on Apple's `container`, with explicit mounts.
+
+Nothing from the host is visible inside a box unless it is listed on create
+with --rw/--ro (or mounted into the image itself).  No $HOME mount, ever.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+CONTAINER = shutil.which("container") or "/opt/homebrew/bin/container"
+CFG_ROOT = Path(
+    os.environ.get("CBOX_CONFIG_DIR")
+    or (Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cbox")
+)
+BOXES = CFG_ROOT / "boxes"
+DEFAULT_IMAGE = os.environ.get("CBOX_DEFAULT_IMAGE", "registry.opensuse.org/opensuse/toolbox:latest")
+NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+
+
+def die(msg: str, code: int = 1) -> "NoReturn":
+    print(f"cbox: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def run(argv: list[str], **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, **kw)
+
+
+def cid_for(name: str) -> str:
+    return f"cbox-{name}"
+
+
+def valid_name(name: str) -> bool:
+    return bool(name) and name[0].isalnum() and all(c in NAME_CHARS for c in name)
+
+
+def box_path(name: str) -> Path:
+    return BOXES / f"{name}.json"
+
+
+def load_box(name: str) -> dict:
+    p = box_path(name)
+    if not p.exists():
+        die(f"no such box: {name}")
+    return json.loads(p.read_text())
+
+
+def load_all() -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    if BOXES.is_dir():
+        for p in sorted(BOXES.glob("*.json")):
+            try:
+                out[p.stem] = json.loads(p.read_text())
+            except Exception:
+                pass
+    return out
+
+
+def save_box(cfg: dict) -> None:
+    BOXES.mkdir(parents=True, exist_ok=True)
+    box_path(cfg["name"]).write_text(json.dumps(cfg, indent=2) + "\n")
+
+
+def group_path(name: str) -> Path:
+    return CFG_ROOT / "groups" / f"{name}.json"
+
+
+def load_group(name: str) -> dict:
+    p = group_path(name)
+    if not p.exists():
+        die(f"no such group: {name}")
+    return json.loads(p.read_text())
+
+
+def load_all_groups() -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    gdir = CFG_ROOT / "groups"
+    if gdir.is_dir():
+        for p in sorted(gdir.glob("*.json")):
+            try:
+                out[p.stem] = json.loads(p.read_text())
+            except Exception:
+                pass
+    return out
+
+
+def save_group(g: dict) -> None:
+    gdir = CFG_ROOT / "groups"
+    gdir.mkdir(parents=True, exist_ok=True)
+    group_path(g["name"]).write_text(json.dumps(g, indent=2) + "\n")
+
+
+def container_list_json() -> list[dict]:
+    p = run([CONTAINER, "list", "--all", "--format", "json"], capture_output=True, text=True)
+    if p.returncode != 0:
+        return []
+    try:
+        data = json.loads(p.stdout or "[]")
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def container_states() -> dict[str, str]:
+    states = {}
+    for item in container_list_json():
+        ident = item.get("id") or item.get("ID") or item.get("name") or ""
+        status = item.get("status") or item.get("state") or item.get("STATE") or ""
+        if isinstance(status, dict):
+            status = status.get("state", "")
+        states[str(ident)] = str(status).lower()
+    return states
+
+
+def container_has_started(cid: str) -> bool:
+    for item in container_list_json():
+        if str(item.get("id") or item.get("ID") or "") != cid:
+            continue
+        status = item.get("status")
+        if isinstance(status, dict) and status.get("startedDate"):
+            return True
+        # fall back to inspect data for other CLI shapes
+    return False
+
+
+# ---------- mount policy ----------
+
+def _near(p: Path, q: Path) -> bool:
+    """True if p and q overlap (same, ancestor, or descendant)."""
+    return p == q or p in q.parents or q in p.parents
+
+
+SENSITIVE = [
+    Path.home() / ".ssh",
+    Path.home() / ".gnupg",
+    Path.home() / ".pi",
+    Path.home() / ".claude",
+    Path.home() / ".config/devnode",
+    Path.home() / ".config/bdrun",
+    Path.home() / ".bdrun",
+    Path.home() / ".aard",
+    Path.home() / ".aws",
+    Path.home() / ".kube",
+    Path.home() / ".netrc",
+    Path.home() / ".git-credentials",
+]
+
+
+def check_mount_source(raw: str, allow_home: bool = False) -> Path:
+    p = Path(raw).expanduser().resolve()
+    if not p.exists():
+        die(f"mount source does not exist: {p}")
+    home = Path.home().resolve()
+    if p == Path("/"):
+        die("refusing to mount / (be explicit)")
+    if not allow_home:
+        if p == home or p in home.parents:
+            die(f"refusing to mount home or an ancestor of home: {p} (use --allow-home to override)")
+        for s in SENSITIVE:
+            s = s.resolve()
+            if _near(p, s):
+                die(f"refusing to mount sensitive path or its container: {p} (conflicts with {s}; use --allow-home to override)")
+    return p
+
+
+def parse_mount(arg: str, mode: str, allow_home: bool = False) -> dict:
+    host_part, sep, dest_part = arg.partition(":")
+    src = check_mount_source(host_part, allow_home=allow_home)
+    if sep and dest_part:
+        if not dest_part.startswith("/"):
+            die(f"mount target must be absolute: {arg!r}")
+        dst = os.path.normpath(dest_part)
+    else:
+        # keep the user-visible (logical) path as the target so /tmp stays /tmp
+        dst = os.path.normpath(os.path.abspath(os.path.expanduser(host_part)))
+    return {"from": str(src), "to": dst, "mode": mode}
+
+
+def validate_mounts(mounts: list[dict]) -> None:
+    seen: dict[str, str] = {}
+    out: list[dict] = []
+    for m in mounts:
+        if m["to"] in seen:
+            if seen[m["to"]] != m["mode"]:
+                die(f"conflicting mount modes for {m['to']}")
+            continue
+        seen[m["to"]] = m["mode"]
+        out.append(m)
+    mounts[:] = out
+
+
+# ---------- container helpers ----------
+
+def ensure_service() -> None:
+    p = run([CONTAINER, "system", "status"], capture_output=True, text=True)
+    if p.returncode == 0 and "running" in (p.stdout or ""):
+        return
+    die("container system service is not running; run: container system start")
+
+
+SETUP_USER_SH = r"""
+U="__USER__"; CB_UID="__UID__"; CB_GID="__GID__"; H="__HOME__"
+if ! grep -q "^$U:" /etc/passwd 2>/dev/null; then
+  GNAME=$(awk -F: -v g="$CB_GID" '$3==g {print $1; exit}' /etc/group 2>/dev/null)
+  if [ -z "$GNAME" ]; then
+    if command -v groupadd >/dev/null 2>&1; then groupadd -g "$CB_GID" "$U"; else addgroup -g "$CB_GID" "$U"; fi
+    GNAME="$U"
+  fi
+  SH=$(command -v bash 2>/dev/null || echo /bin/sh)
+  if command -v useradd >/dev/null 2>&1; then
+    useradd -u "$CB_UID" -g "$CB_GID" -d "$H" -M -s "$SH" "$U" || exit 1
+  else
+    if ! adduser -D -u "$CB_UID" -G "$GNAME" -h "$H" -s "$SH" "$U" 2>/dev/null; then
+      adduser -D -u "$CB_UID" -g "$GNAME" -h "$H" -s "$SH" "$U" || exit 1
+    fi
+  fi
+fi
+mkdir -p "$H"
+chown "$CB_UID:$CB_GID" "$H"
+if command -v sudo >/dev/null 2>&1; then
+  mkdir -p /etc/sudoers.d
+  echo "$U ALL=(ALL) NOPASSWD: ALL" > "/etc/sudoers.d/90-$U"
+  chmod 440 "/etc/sudoers.d/90-$U"
+fi
+true
+"""
+
+
+def setup_user(cfg: dict) -> None:
+    if cfg.get("user_ready"):
+        return
+    cid = cid_for(cfg["name"])
+    script = (
+        SETUP_USER_SH.replace("__USER__", cfg["user"])
+        .replace("__UID__", str(cfg["uid"]))
+        .replace("__GID__", str(cfg["gid"]))
+        .replace("__HOME__", cfg["home"])
+    )
+    p = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", script], capture_output=True, text=True)
+    if p.returncode != 0:
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        die(f"failed to initialise user {cfg['user']} in {cid}")
+    cfg["user_ready"] = True
+    save_box(cfg)
+
+
+def ensure_running(cfg: dict) -> None:
+    cid = cid_for(cfg["name"])
+    states = container_states()
+    st = states.get(cid)
+    if st is None:
+        die(f"container {cid} is missing; remove and recreate the box with `cbox create`")
+    if st != "running":
+        p = run([CONTAINER, "start", cid], capture_output=True, text=True)
+        if p.returncode != 0:
+            if p.stderr:
+                sys.stderr.write(p.stderr)
+            die(f"failed to start {cid}")
+    setup_user(cfg)
+
+
+def mount_flags(cfg: dict) -> list[str]:
+    flags: list[str] = []
+    for m in cfg.get("mounts", []):
+        spec = f"type=bind,source={m['from']},target={m['to']}"
+        if m.get("mode") == "ro":
+            spec += ",readonly"
+        flags += ["--mount", spec]
+    return flags
+
+
+def env_flags(cfg: dict) -> list[str]:
+    flags: list[str] = []
+    for k, v in (cfg.get("env") or {}).items():
+        flags += ["-e", f"{k}={v}"]
+    return flags
+
+
+def host_cwd_paths() -> tuple[Path, Path]:
+    physical = Path.cwd().resolve()
+    logical = physical
+    pwd = os.environ.get("PWD")
+    if pwd:
+        try:
+            if Path(pwd).resolve() == physical:
+                logical = Path(os.path.normpath(pwd))
+        except OSError:
+            pass
+    return physical, logical
+
+
+def mapped_cwd(cfg: dict) -> str | None:
+    """Return cwd translated into the box if it falls inside a configured mount."""
+    physical, logical = host_cwd_paths()
+    for m in cfg.get("mounts", []):
+        src = Path(m["from"])
+        dst = Path(m["to"])
+        for cwd in (logical, physical):
+            try:
+                rel = cwd.relative_to(src)
+            except ValueError:
+                continue
+            return str(dst / rel) if str(rel) != "." else str(dst)
+    return None
+
+
+def container_dir_exists(cfg: dict, path: str, as_root: bool = False) -> bool:
+    cid = cid_for(cfg["name"])
+    cmd = [CONTAINER, "exec"]
+    cmd += ["-u", "root"] if as_root else ["-u", cfg["user"]]
+    cmd += [cid, "test", "-d", path]
+    return run(cmd, capture_output=True).returncode == 0
+
+
+def workdir_for(cfg: dict, as_root: bool = False) -> str:
+    mapped = mapped_cwd(cfg)
+    if mapped is not None:
+        return mapped
+    physical, logical = host_cwd_paths()
+    for cand in (logical, physical):
+        s = str(cand)
+        if container_dir_exists(cfg, s, as_root=as_root):
+            return s
+    if as_root:
+        return "/root"
+    return cfg.get("home") or "/root"
+
+
+def detect_shell(cfg: dict) -> str:
+    if cfg.get("shell"):
+        return str(cfg["shell"])
+    cid = cid_for(cfg["name"])
+    p = run([CONTAINER, "exec", cid, "sh", "-c", "command -v bash >/dev/null 2>&1 && echo bash || echo sh"],
+            capture_output=True, text=True)
+    if p.returncode == 0:
+        sh = (p.stdout or "").strip().splitlines()
+        if sh and sh[-1] in ("bash", "sh"):
+            return sh[-1]
+    return "sh"
+
+
+def create_container_cmd(cfg: dict, image: str | None = None, cid: str | None = None) -> list[str]:
+    cid = cid or cid_for(cfg["name"])
+    cmd: list[str] = [CONTAINER, "create", "--name", cid, "--uid", str(cfg["uid"]), "--gid", str(cfg["gid"])]
+    cmd += ["-e", f"HOME={cfg['home']}", "-e", f"USER={cfg['user']}", "-e", f"LOGNAME={cfg['user']}"]
+    if cfg.get("cpus"):
+        cmd += ["--cpus", str(cfg["cpus"])]
+    if cfg.get("memory"):
+        cmd += ["--memory", cfg["memory"]]
+    if cfg.get("network") == "none":
+        cmd += ["--network", "none"]
+    cmd += env_flags(cfg)
+    cmd += mount_flags(cfg)
+    cmd += ["--entrypoint", "/bin/sh", image or cfg["image"], "-c", "exec sleep 2147483647"]
+    return cmd
+
+
+def recreate_container(cfg: dict) -> None:
+    """Recreate the box container with cfg's mounts, preserving its rootfs via commit."""
+    cid = cid_for(cfg["name"])
+    ensure_service()
+    states = container_states()
+    st = states.get(cid)
+    if st is None:
+        die(f"container {cid} is missing; remove and recreate the box with `cbox create`")
+    was_running = st == "running"
+    started = container_has_started(cid)
+    slug = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in cfg["name"].lower()) or "box"
+    snap = f"cbox-snap-{slug}:latest"
+    image_for_new = cfg["image"]
+    if started:
+        if was_running:
+            p = run([CONTAINER, "stop", cid], capture_output=True, text=True)
+            if p.returncode != 0:
+                if p.stderr:
+                    sys.stderr.write(p.stderr)
+                die(f"failed to stop {cid} to update mounts")
+        p = run([CONTAINER, "commit", cid, snap], capture_output=True, text=True)
+        if p.returncode != 0:
+            if was_running:
+                run([CONTAINER, "start", cid], capture_output=True)
+            if p.stderr:
+                sys.stderr.write(p.stderr)
+            die(f"failed to snapshot box filesystem before updating mounts (if the box's snapshot image is missing, `cbox reset {cfg['name']}` recreates it from the base image, losing in-box state)")
+        image_for_new = snap
+    p = run([CONTAINER, "rm", cid], capture_output=True, text=True)
+    if p.returncode != 0:
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        die(f"failed to replace container {cid} (snapshot image left as {snap})" if started else f"failed to replace container {cid}")
+    p = run(create_container_cmd(cfg, image=image_for_new, cid=cid), capture_output=True, text=True)
+    if p.returncode != 0:
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        die(f"failed to recreate {cid} from snapshot {snap}")
+    p = run([CONTAINER, "start", cid], capture_output=True, text=True)
+    if p.returncode != 0:
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        die(f"recreated {cid} but failed to start it (snapshot image: {snap})")
+
+
+def ensure_cwd_shared(cfg: dict, allow_home: bool = False) -> dict:
+    """Make sure the current host directory is bind-mounted read-write into the box."""
+    if mapped_cwd(cfg) is not None:
+        return cfg
+    physical, logical = host_cwd_paths()
+    src = check_mount_source(str(logical), allow_home=allow_home)
+    if allow_home:
+        print(f"cbox: warning: --allow-home: mounting {src} (may include secrets)", file=sys.stderr)
+    dst = os.path.normpath(str(logical))
+    mounts = list(cfg.get("mounts", []))
+    if not any(m["to"] == dst for m in mounts):
+        mounts.append({"from": str(src), "to": dst, "mode": "rw"})
+        validate_mounts(mounts)
+        new_cfg = dict(cfg)
+        new_cfg["mounts"] = mounts
+        print(f"cbox: sharing cwd rw: {src} -> {dst} (recreating container, rootfs preserved)", file=sys.stderr)
+        recreate_container(new_cfg)
+        save_box(new_cfg)
+        cfg = new_cfg
+    return cfg
+
+
+def exec_box(cfg: dict, args: list[str], as_root: bool = False) -> int:
+    ensure_running(cfg)
+    cid = cid_for(cfg["name"])
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    cmd: list[str] = [CONTAINER, "exec"]
+    if tty:
+        cmd += ["-it"]
+    else:
+        cmd += ["-i"]
+    if as_root:
+        cmd += ["-u", "root", "-e", "HOME=/root", "-e", "USER=root"]
+    else:
+        cmd += ["-u", cfg["user"], "-e", f"HOME={cfg['home']}", "-e", f"USER={cfg['user']}", "-e", f"LOGNAME={cfg['user']}"]
+    cmd += env_flags(cfg)
+    cmd += ["-w", workdir_for(cfg, as_root=as_root), cid]
+    if args:
+        cmd += args
+    else:
+        cmd += [detect_shell(cfg), "-l"]
+    return run(cmd).returncode
+
+
+# ---------- commands ----------
+
+def cmd_create(ns: argparse.Namespace) -> int:
+    name = ns.name
+    if not valid_name(name):
+        die(f"invalid box name: {name!r}")
+    if box_path(name).exists():
+        die(f"box already exists: {name} (use `cbox rm {name}` first)")
+    ensure_service()
+    cid = cid_for(name)
+
+    allow_home = getattr(ns, "allow_home", False)
+    own_mounts = [parse_mount(a, "rw", allow_home) for a in ns.rw] + [parse_mount(a, "ro", allow_home) for a in ns.ro]
+    if getattr(ns, "share_cwd", False):
+        _, logical = host_cwd_paths()
+        own_mounts.append(parse_mount(str(logical), "rw", allow_home))
+    if allow_home:
+        print("cbox: warning: --allow-home: home/secret-path mount refusals overridden", file=sys.stderr)
+
+    own_env: dict[str, str] = {}
+    for e in ns.env:
+        if "=" not in e:
+            die(f"--env expects KEY=VALUE, got {e!r}")
+        k, v = e.split("=", 1)
+        own_env[k] = v
+
+    group_names = list(getattr(ns, "group", []) or [])
+    group_mounts: list[dict] = []
+    group_env: dict[str, str] = {}
+    for gname in group_names:
+        g = load_group(gname)
+        group_mounts += [dict(m) for m in g.get("mounts", [])]
+        group_env.update(g.get("env") or {})
+    mounts = group_mounts + own_mounts
+    validate_mounts(mounts)
+    env = {**group_env, **own_env}
+
+    try:
+        host_pw = pwd.getpwuid(os.getuid())
+        user = host_pw.pw_name
+    except KeyError:
+        user = "user"
+    if not valid_name(user):
+        user = "user"
+    uid = os.getuid()
+    gid = os.getgid()
+    home = f"/home/{user}"
+    cfg = {
+        "name": name,
+        "image": ns.image,
+        "cpus": ns.cpus,
+        "memory": ns.memory,
+        "mounts": mounts,
+        "env": env,
+        "network": ns.network,
+        "shell": ns.shell,
+        "groups": list(dict.fromkeys(group_names)),
+        "user": user,
+        "uid": uid,
+        "gid": gid,
+        "home": home,
+        "user_ready": False,
+        "created": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+    # refuse to clobber a leftover container
+    states = container_states()
+    if cid in states:
+        die(f"container {cid} already exists but has no box config; run: container rm -f {cid}")
+
+    cmd = create_container_cmd(cfg, image=ns.image, cid=cid)
+    p = run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        die("container create failed")
+    save_box(cfg)
+    print(f"created box {name} ({cid}) from {ns.image}")
+    if group_names:
+        print(f"groups: {', '.join(dict.fromkeys(group_names))}")
+    if mounts:
+        print("mounts:")
+        for m in mounts:
+            print(f"  {m['mode']:2}  {m['from']} -> {m['to']}")
+    else:
+        print("mounts: none (only the box's own rootfs is writable)")
+    print("no host directories (in particular $HOME) are mounted unless listed above")
+    if ns.network == "none":
+        print("network: none (loopback only)")
+    if not ns.no_start:
+        p = run([CONTAINER, "start", cid], capture_output=True, text=True)
+        if p.returncode != 0:
+            if p.stderr:
+                sys.stderr.write(p.stderr)
+            die(f"created box {name}, but failed to start {cid}")
+        print(f"started; enter with: cbox enter {name}")
+    else:
+        print(f"not started; start with: cbox start {name}")
+    return 0
+
+
+def cmd_start(ns: argparse.Namespace) -> int:
+    cfg = load_box(ns.name)
+    ensure_service()
+    ensure_running(cfg)
+    return 0
+
+
+def cmd_stop(ns: argparse.Namespace) -> int:
+    cfg = load_box(ns.name)
+    return run([CONTAINER, "stop", cid_for(cfg["name"])]).returncode
+
+
+def cmd_enter(ns: argparse.Namespace) -> int:
+    cfg = load_box(ns.name)
+    args = ns.cmd
+    if args and args[0] == "--":
+        args = args[1:]
+    if ns.share_cwd:
+        cfg = ensure_cwd_shared(cfg, allow_home=ns.allow_home)
+    return exec_box(cfg, args, as_root=ns.root)
+
+
+def cmd_run(ns: argparse.Namespace) -> int:
+    cfg = load_box(ns.name)
+    args = ns.cmd
+    if args and args[0] == "--":
+        args = args[1:]
+    if not args:
+        die("run needs a command (try: cbox run NAME -- command ...)")
+    if ns.share_cwd:
+        cfg = ensure_cwd_shared(cfg, allow_home=ns.allow_home)
+    return exec_box(cfg, args, as_root=ns.root)
+
+
+def cmd_ls(ns: argparse.Namespace) -> int:
+    boxes = load_all()
+    states = container_states() if boxes else {}
+    if not boxes:
+        print("no boxes")
+        return 0
+    rows = []
+    for name, cfg in boxes.items():
+        cid = cid_for(name)
+        st = states.get(cid, "missing")
+        groups = ",".join(cfg.get("groups") or []) or "-"
+        rows.append((name, cfg.get("image", "?"), st, groups, cfg.get("mounts", [])))
+    w0 = max(len(r[0]) for r in rows + [("NAME", "", "", "", [])])
+    w1 = max(len(r[1]) for r in rows + [("", "IMAGE", "", "", [])])
+    w2 = max(len(r[2]) for r in rows + [("", "", "STATE", "", [])])
+    w3 = max(len(r[3]) for r in rows + [("", "", "", "GROUPS", [])])
+    print(f"{'NAME':<{w0}}  {'IMAGE':<{w1}}  {'STATE':<{w2}}  {'GROUPS':<{w3}}")
+    for name, image, st, groups, mounts in rows:
+        print(f"{name:<{w0}}  {image:<{w1}}  {st:<{w2}}  {groups:<{w3}}")
+        for m in mounts:
+            path = m["from"] if m["from"] == m["to"] else f"{m['from']} -> {m['to']}"
+            print(f"    {m['mode']:2}  {path}")
+    return 0
+
+
+def cmd_info(ns: argparse.Namespace) -> int:
+    cfg = load_box(ns.name)
+    cid = cid_for(cfg["name"])
+    states = container_states()
+    print(json.dumps(cfg, indent=2))
+    print(f"container: {cid} ({states.get(cid, 'missing')})")
+    return 0
+
+
+def cmd_unshare(ns: argparse.Namespace) -> int:
+    """Remove a shared directory from a box (recreates the container, keeping its rootfs)."""
+    cfg = load_box(ns.name)
+    mounts = list(cfg.get("mounts", []))
+    physical, logical = host_cwd_paths()
+    matches: list[int] = []
+    if getattr(ns, "path", None):
+        raw = ns.path
+        norm_dst = os.path.normpath(os.path.abspath(os.path.expanduser(raw)))
+        resolved_src = str(Path(raw).expanduser().resolve())
+        for i, m in enumerate(mounts):
+            if m["to"] == norm_dst or m["to"] == raw or m["from"] == resolved_src:
+                matches.append(i)
+    else:
+        candidates: list[tuple[int, int]] = []
+        for i, m in enumerate(mounts):
+            src = Path(m["from"])
+            dst = Path(m["to"])
+            if physical == src or src in physical.parents or logical == dst or dst in logical.parents:
+                candidates.append((len(str(dst)) + len(str(src)), i))
+        if candidates:
+            candidates.sort(reverse=True)
+            matches = [candidates[0][1]]
+    if not matches:
+        where = ns.path if getattr(ns, "path", None) else str(logical)
+        die(f"no mount matches {where} in box {cfg['name']}")
+    idx = set(matches)
+    removed = [m for i, m in enumerate(mounts) if i in idx]
+    new_mounts = [m for i, m in enumerate(mounts) if i not in idx]
+    new_cfg = dict(cfg)
+    new_cfg["mounts"] = new_mounts
+    validate_mounts(new_mounts)
+    desc = ", ".join(f"{m['mode']} {m['from']}" + ("" if m["from"] == m["to"] else f" -> {m['to']}") for m in removed)
+    print(f"cbox: unsharing {desc} (recreating container, rootfs preserved)", file=sys.stderr)
+    recreate_container(new_cfg)
+    save_box(new_cfg)
+    print(f"unshared {desc} from box {cfg['name']}")
+    return 0
+
+
+def cmd_group_create(ns: argparse.Namespace) -> int:
+    name = ns.name
+    if not valid_name(name):
+        die(f"invalid group name: {name!r}")
+    if group_path(name).exists():
+        die(f"group already exists: {name} (use `cbox group rm {name}` first)")
+    allow_home = getattr(ns, "allow_home", False)
+    mounts = [parse_mount(a, "rw", allow_home) for a in ns.rw] + [parse_mount(a, "ro", allow_home) for a in ns.ro]
+    validate_mounts(mounts)
+    env: dict[str, str] = {}
+    for e in ns.env:
+        if "=" not in e:
+            die(f"--env expects KEY=VALUE, got {e!r}")
+        k, v = e.split("=", 1)
+        env[k] = v
+    if allow_home:
+        print("cbox: warning: --allow-home: group preset may mount home/secret paths", file=sys.stderr)
+    g = {
+        "name": name,
+        "mounts": mounts,
+        "env": env,
+        "created": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    save_group(g)
+    print(f"created group {name}")
+    for m in mounts:
+        print(f"  {m['mode']:2}  {m['from']} -> {m['to']}")
+    if env:
+        print("  env: " + ", ".join(f"{k}={v}" for k, v in env.items()))
+    return 0
+
+
+def cmd_group_ls(ns: argparse.Namespace) -> int:
+    groups = load_all_groups()
+    if not groups:
+        print("no groups")
+        return 0
+    for name, g in groups.items():
+        print(name)
+        for m in g.get("mounts", []):
+            path = m["from"] if m["from"] == m["to"] else f"{m['from']} -> {m['to']}"
+            print(f"    {m['mode']:2}  {path}")
+        for k, v in (g.get("env") or {}).items():
+            print(f"    env {k}={v}")
+    return 0
+
+
+def cmd_group_show(ns: argparse.Namespace) -> int:
+    print(json.dumps(load_group(ns.name), indent=2))
+    return 0
+
+
+def cmd_group_rm(ns: argparse.Namespace) -> int:
+    load_group(ns.name)
+    group_path(ns.name).unlink(missing_ok=True)
+    print(f"removed group {ns.name} (existing boxes keep mounts/env already applied)")
+    return 0
+
+
+def cmd_group_apply(ns: argparse.Namespace) -> int:
+    cfg = load_box(ns.box)
+    g = load_group(ns.group)
+    mounts = list(cfg.get("mounts", []))
+    by_to = {m["to"]: m for m in mounts}
+    added_mounts: list[dict] = []
+    for gm in g.get("mounts", []):
+        if gm["to"] in by_to:
+            if by_to[gm["to"]]["mode"] != gm["mode"]:
+                die(f"mount conflict for {gm['to']}: box has {by_to[gm['to']]['mode']}, group {ns.group} has {gm['mode']}")
+            continue
+        m = dict(gm)
+        mounts.append(m)
+        by_to[m["to"]] = m
+        added_mounts.append(m)
+    validate_mounts(mounts)
+    env = dict(cfg.get("env") or {})
+    env_added = False
+    for k, v in (g.get("env") or {}).items():
+        if k not in env:
+            env[k] = v
+            env_added = True
+    new_cfg = dict(cfg)
+    new_cfg["mounts"] = mounts
+    new_cfg["env"] = env
+    groups = list(cfg.get("groups") or [])
+    if ns.group not in groups:
+        groups.append(ns.group)
+    new_cfg["groups"] = groups
+    if added_mounts:
+        print(f"cbox: applying group {ns.group}: adding {len(added_mounts)} mount(s) (recreating container, rootfs preserved)", file=sys.stderr)
+        recreate_container(new_cfg)
+    save_box(new_cfg)
+    print(f"applied group {ns.group} to box {cfg['name']}")
+    return 0
+
+
+def cmd_rm(ns: argparse.Namespace) -> int:
+    cfg = load_box(ns.name)
+    cid = cid_for(cfg["name"])
+    run([CONTAINER, "stop", cid], capture_output=True)
+    p = run([CONTAINER, "rm", cid], capture_output=True, text=True)
+    # a missing container is fine
+    if p.returncode != 0 and "not found" not in (p.stderr or "").lower() and "no such" not in (p.stderr or "").lower():
+        sys.stderr.write(p.stderr or "")
+    slug = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in cfg["name"].lower()) or "box"
+    run([CONTAINER, "image", "rm", f"cbox-snap-{slug}:latest"], capture_output=True)
+    box_path(cfg["name"]).unlink(missing_ok=True)
+    print(f"removed box {cfg['name']}")
+    return 0
+
+
+def cmd_reset(ns: argparse.Namespace) -> int:
+    """Discard the box rootfs and recreate the container from the base image with the same config."""
+    cfg = load_box(ns.name)
+    cid = cid_for(cfg["name"])
+    ensure_service()
+    run([CONTAINER, "stop", cid], capture_output=True)
+    p = run([CONTAINER, "rm", cid], capture_output=True, text=True)
+    if p.returncode != 0 and "not found" not in (p.stderr or "").lower() and "no such" not in (p.stderr or "").lower():
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        die(f"failed to remove {cid}")
+    # remove the old snapshot image (only this box uses it) and recreate cleanly
+    slug = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in cfg["name"].lower()) or "box"
+    run([CONTAINER, "image", "rm", f"cbox-snap-{slug}:latest"], capture_output=True)
+    cfg["user_ready"] = False
+    save_box(cfg)
+    p = run(create_container_cmd(cfg, image=cfg["image"], cid=cid), capture_output=True, text=True)
+    if p.returncode != 0:
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        die(f"failed to recreate {cid} from base image {cfg['image']}")
+    ensure_running(cfg)
+    print(f"reset box {cfg['name']} (container recreated from {cfg['image']}; box rootfs state discarded)")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="cbox", description="distrobox-ish boxes on Apple's container, explicit mounts only")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("create", help="create a box")
+    p.add_argument("name")
+    p.add_argument("--image", default=DEFAULT_IMAGE, help=f"OCI image (default: {DEFAULT_IMAGE})")
+    p.add_argument("--group", action="append", default=[], metavar="NAME", help="apply a group preset (repeatable)")
+    p.add_argument("--rw", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-write (repeatable)")
+    p.add_argument("--ro", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-only (repeatable)")
+    p.add_argument("--env", action="append", default=[], metavar="K=V", help="set an env var inside the box (repeatable; overrides group env)")
+    p.add_argument("--cpus", help="number of CPUs (default: container default)")
+    p.add_argument("--memory", help="memory limit, e.g. 4G (default: container default)")
+    p.add_argument("--network", choices=["default", "none"], default="default", help="network mode; none = loopback only")
+    p.add_argument("--shell", help="shell to run when entering (default: auto bash/sh)")
+    p.add_argument("--share-cwd", action="store_true", help="bind-mount the current directory rw")
+    p.add_argument("--allow-home", action="store_true", help="allow mounting $HOME, its ancestors, or secret paths (explicit opt-in)")
+    p.add_argument("--no-start", action="store_true", help="create the container but do not start it")
+    p.set_defaults(func=cmd_create)
+
+    p = sub.add_parser("start"); p.add_argument("name"); p.set_defaults(func=cmd_start)
+    p = sub.add_parser("stop"); p.add_argument("name"); p.set_defaults(func=cmd_stop)
+
+    p = sub.add_parser("enter", help="interactive shell (or run args) inside a box")
+    p.add_argument("--root", action="store_true", help="run as root inside the box (for package installs)")
+    p.add_argument("--share-cwd", action="store_true", help="bind-mount cwd rw into the box (recreates container if needed, keeping its rootfs)")
+    p.add_argument("--allow-home", action="store_true", help="allow sharing/mounting $HOME, its ancestors, or secret paths (explicit opt-in)")
+    p.add_argument("name")
+    p.add_argument("cmd", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_enter)
+
+    p = sub.add_parser("run", help="run a command inside a box")
+    p.add_argument("--root", action="store_true", help="run as root inside the box (for package installs)")
+    p.add_argument("--share-cwd", action="store_true", help="bind-mount cwd rw into the box (recreates container if needed, keeping its rootfs)")
+    p.add_argument("--allow-home", action="store_true", help="allow sharing/mounting $HOME, its ancestors, or secret paths (explicit opt-in)")
+    p.add_argument("name")
+    p.add_argument("cmd", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("ls", help="list boxes"); p.set_defaults(func=cmd_ls)
+    p = sub.add_parser("info", help="show box config"); p.add_argument("name"); p.set_defaults(func=cmd_info)
+    p = sub.add_parser("rm", help="stop, delete container, remove box config"); p.add_argument("name"); p.set_defaults(func=cmd_rm)
+    p = sub.add_parser("reset", help="discard box rootfs and recreate container from base image (same config/mounts)"); p.add_argument("name"); p.set_defaults(func=cmd_reset)
+
+    p = sub.add_parser("unshare", aliases=["umount", "unmount"], help="remove a shared directory from a box (recreates container, rootfs preserved)")
+    p.add_argument("name")
+    p.add_argument("path", nargs="?", help="host path or mount target (default: the mount containing cwd)")
+    p.set_defaults(func=cmd_unshare)
+
+    gp = sub.add_parser("group", help="manage group presets (shared mounts/env for related boxes)")
+    gsub = gp.add_subparsers(dest="group_cmd", required=True)
+    p = gsub.add_parser("create", help="define a group preset")
+    p.add_argument("name")
+    p.add_argument("--rw", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-write (repeatable)")
+    p.add_argument("--ro", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-only (repeatable)")
+    p.add_argument("--env", action="append", default=[], metavar="K=V", help="default env var (repeatable)")
+    p.add_argument("--allow-home", action="store_true", help="allow mounting $HOME, its ancestors, or secret paths in the preset")
+    p.set_defaults(func=cmd_group_create)
+    p = gsub.add_parser("ls", help="list group presets"); p.set_defaults(func=cmd_group_ls)
+    p = gsub.add_parser("show", help="show a group preset as JSON"); p.add_argument("name"); p.set_defaults(func=cmd_group_show)
+    p = gsub.add_parser("rm", help="delete a group preset (existing boxes keep what was applied)"); p.add_argument("name"); p.set_defaults(func=cmd_group_rm)
+    p = gsub.add_parser("apply", help="apply a group preset to an existing box (recreates container if mounts change)")
+    p.add_argument("box"); p.add_argument("group"); p.set_defaults(func=cmd_group_apply)
+
+    args = ap.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)
