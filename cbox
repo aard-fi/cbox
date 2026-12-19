@@ -204,6 +204,47 @@ def parse_mount(arg: str, mode: str, allow_home: bool = False) -> dict:
     return {"from": str(src), "to": dst, "mode": mode}
 
 
+def parse_env_file(path: Path, home: str) -> dict[str, str]:
+    """Parse an export-only shell env file into values valid inside the box.
+
+    Handles the simple 'export KEY=VALUE' (or bare KEY=VALUE) dialect; it does
+    not evaluate shell code.  ~ and $HOME are rewritten from the host to the
+    box home before being passed with -e.
+    """
+    env: dict[str, str] = {}
+    try:
+        lines = path.read_text().splitlines()
+    except OSError as exc:
+        die(f"cannot read env file {path}: {exc}")
+    for lineno, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "`" in line or "$(" in line:
+            die(f"unsupported shell command substitution in env file {path}:{lineno}")
+        try:
+            tokens = shlex.split(line, comments=True, posix=True)
+        except ValueError as exc:
+            die(f"invalid quoting in env file {path}:{lineno}: {exc}")
+        if tokens and tokens[0] == "export":
+            tokens = tokens[1:]
+        if not tokens:
+            continue
+        for tok in tokens:
+            if "=" not in tok:
+                die(f"unsupported line in env file {path}:{lineno} (want KEY=VALUE)")
+            key, value = tok.split("=", 1)
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+                die(f"invalid variable name in env file {path}:{lineno}: {key!r}")
+            value = value.replace("${HOME}", home).replace("$HOME", home)
+            if value == "~":
+                value = home
+            elif value.startswith("~/"):
+                value = home + value[1:]
+            env[key] = value
+    return env
+
+
 def validate_mounts(mounts: list[dict]) -> None:
     seen: dict[str, str] = {}
     out: list[dict] = []
@@ -911,6 +952,17 @@ def cmd_create(ns: argparse.Namespace) -> int:
     ensure_service()
     cid = cid_for(name)
 
+    try:
+        host_pw = pwd.getpwuid(os.getuid())
+        user = host_pw.pw_name
+    except KeyError:
+        user = "user"
+    if not valid_name(user):
+        user = "user"
+    uid = os.getuid()
+    gid = os.getgid()
+    home = f"/home/{user}"
+
     allow_home = getattr(ns, "allow_home", False)
     own_mounts = [parse_mount(a, "rw", allow_home) for a in ns.rw] + [parse_mount(a, "ro", allow_home) for a in ns.ro]
     if getattr(ns, "share_cwd", False):
@@ -925,6 +977,24 @@ def cmd_create(ns: argparse.Namespace) -> int:
             die(f"--env expects KEY=VALUE, got {e!r}")
         k, v = e.split("=", 1)
         own_env[k] = v
+
+    project_spec = getattr(ns, "project", None)
+    file_env: dict[str, str] = {}
+    env_file_paths: list[Path] = []
+    project_cfg: dict | None = None
+    if project_spec is not None:
+        raw_src = project_spec if project_spec else str(Path.home() / "project")
+        src = check_mount_source(raw_src, allow_home=allow_home)
+        dst = f"{home}/project"
+        own_mounts.append({"from": str(src), "to": dst, "mode": "rw"})
+        project_cfg = {"from": str(src), "to": dst}
+    for spec in getattr(ns, "env_file", []) or []:
+        p = Path(spec).expanduser()
+        if not p.is_file():
+            die(f"env file not found: {p}")
+        p = p.resolve()
+        env_file_paths.append(p)
+        file_env.update(parse_env_file(p, home))
 
     own_links: dict[str, str] = {}
     for spec in getattr(ns, "link", []) or []:
@@ -959,20 +1029,14 @@ def cmd_create(ns: argparse.Namespace) -> int:
         group_env.update(g.get("env") or {})
         group_links.update(g.get("links") or {})
     mounts = group_mounts + own_mounts
+    if project_cfg:
+        for m in mounts:
+            if m["to"] == project_cfg["to"] and m["from"] != project_cfg["from"]:
+                die(f"project mount {project_cfg['from']} conflicts with existing mount {m['from']} at {m['to']}")
     validate_mounts(mounts)
-    env = {**group_env, **own_env}
+    env = {**group_env, **file_env, **own_env}
     links = {**group_links, **own_links}
 
-    try:
-        host_pw = pwd.getpwuid(os.getuid())
-        user = host_pw.pw_name
-    except KeyError:
-        user = "user"
-    if not valid_name(user):
-        user = "user"
-    uid = os.getuid()
-    gid = os.getgid()
-    home = f"/home/{user}"
     cfg = {
         "name": name,
         "image": ns.image,
@@ -985,6 +1049,8 @@ def cmd_create(ns: argparse.Namespace) -> int:
         "groups": list(dict.fromkeys(group_names)),
         "links": links,
         "bdrun": bdrun_cfg,
+        "project": project_cfg,
+        "env_files": [str(p) for p in env_file_paths],
         "user": user,
         "uid": uid,
         "gid": gid,
@@ -1020,6 +1086,8 @@ def cmd_create(ns: argparse.Namespace) -> int:
             print(f"  {target} -> {source}")
     if bdrun_cfg:
         print(f"bdrun: host commands {', '.join(bdrun_cfg['allow'])} (workdir {bdrun_cfg['workdir']})")
+    if env_file_paths:
+        print("env files: " + ", ".join(str(p) for p in env_file_paths))
     print("no host directories (in particular $HOME) are mounted unless listed above")
     if ns.network == "none":
         print("network: none (loopback only)")
@@ -1084,16 +1152,18 @@ def cmd_ls(ns: argparse.Namespace) -> int:
         cid = cid_for(name)
         st = states.get(cid, "missing")
         groups = ",".join(cfg.get("groups") or []) or "-"
+        envfiles = ",".join(Path(p).name for p in (cfg.get("env_files") or [])) or "-"
         bdrun = ",".join((cfg.get("bdrun") or {}).get("allow") or []) or "-"
-        rows.append((name, cfg.get("image", "?"), st, groups, bdrun, cfg.get("mounts", [])))
-    w0 = max(len(r[0]) for r in rows + [("NAME", "", "", "", "", [])])
-    w1 = max(len(r[1]) for r in rows + [("", "IMAGE", "", "", "", [])])
-    w2 = max(len(r[2]) for r in rows + [("", "", "STATE", "", "", [])])
-    w3 = max(len(r[3]) for r in rows + [("", "", "", "GROUPS", "", [])])
-    w4 = max(len(r[4]) for r in rows + [("", "", "", "", "BDRUN", [])])
-    print(f"{'NAME':<{w0}}  {'IMAGE':<{w1}}  {'STATE':<{w2}}  {'GROUPS':<{w3}}  {'BDRUN':<{w4}}")
-    for name, image, st, groups, bdrun, mounts in rows:
-        print(f"{name:<{w0}}  {image:<{w1}}  {st:<{w2}}  {groups:<{w3}}  {bdrun:<{w4}}")
+        rows.append((name, cfg.get("image", "?"), st, groups, envfiles, bdrun, cfg.get("mounts", [])))
+    w0 = max(len(r[0]) for r in rows + [("NAME", "", "", "", "", "", [])])
+    w1 = max(len(r[1]) for r in rows + [("", "IMAGE", "", "", "", "", [])])
+    w2 = max(len(r[2]) for r in rows + [("", "", "STATE", "", "", "", [])])
+    w3 = max(len(r[3]) for r in rows + [("", "", "", "GROUPS", "", "", [])])
+    w4 = max(len(r[4]) for r in rows + [("", "", "", "", "ENV", "", [])])
+    w5 = max(len(r[5]) for r in rows + [("", "", "", "", "", "BDRUN", [])])
+    print(f"{'NAME':<{w0}}  {'IMAGE':<{w1}}  {'STATE':<{w2}}  {'GROUPS':<{w3}}  {'ENV':<{w4}}  {'BDRUN':<{w5}}")
+    for name, image, st, groups, envfiles, bdrun, mounts in rows:
+        print(f"{name:<{w0}}  {image:<{w1}}  {st:<{w2}}  {groups:<{w3}}  {envfiles:<{w4}}  {bdrun:<{w5}}")
         for m in mounts:
             path = m["from"] if m["from"] == m["to"] else f"{m['from']} -> {m['to']}"
             print(f"    {m['mode']:2}  {path}")
@@ -1119,6 +1189,11 @@ def cmd_info(ns: argparse.Namespace) -> int:
             except Exception:
                 pass
         print(f"bdrun: allow={','.join(bd['allow'])} workdir={bd['workdir']} daemon={daemon}")
+    project = cfg.get("project")
+    if project:
+        print(f"project: {project['from']} -> {project['to']}")
+    if cfg.get("env_files"):
+        print("env files: " + ", ".join(cfg["env_files"]))
     return 0
 
 
@@ -1337,7 +1412,9 @@ def main() -> int:
     p.add_argument("--group", action="append", default=[], metavar="NAME", help="apply a group preset (repeatable)")
     p.add_argument("--rw", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-write (repeatable)")
     p.add_argument("--ro", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-only (repeatable)")
-    p.add_argument("--env", action="append", default=[], metavar="K=V", help="set an env var inside the box (repeatable; overrides group env)")
+    p.add_argument("--env", action="append", default=[], metavar="K=V", help="set an env var inside the box (repeatable; overrides group/env-file)")
+    p.add_argument("--project", nargs="?", const="", metavar="DIR", help="mount project/customer volume DIR (default: ~/project) rw at ~/project")
+    p.add_argument("--env-file", action="append", default=[], metavar="FILE", help="load exported KEY=VALUE vars from FILE (repeatable; ~ and $HOME expand to box home)")
     p.add_argument("--link", action="append", default=[], metavar="TARGET=SOURCE", help="create/overwrite a symlink inside the box (target relative to home; repeatable)")
     p.add_argument("--cpus", help="number of CPUs (default: container default)")
     p.add_argument("--memory", help="memory limit, e.g. 4G (default: container default)")

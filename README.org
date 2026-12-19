@@ -68,6 +68,24 @@ cbox group rm ai
 
 Groups are just saved mount/env presets.  They are copied into the box's config when applied, so later edits to the group don't change existing boxes.  =--allow-home= is needed when a preset touches =$HOME= or paths under =~/.ssh=, =~/.gnupg=, etc. — that's the explicit "yes, I meant it" flag.
 
+** Project volumes and env files
+
+For customer- or project-specific work, mount a volume at =~/project= and load an env file into the box:
+
+#+begin_src sh
+# ~/project is the default mountpoint, so the flag can be bare
+cbox create ge --project
+
+# or point it at another directory
+cbox create ge --project ~/project-cust-ge --env-file ~/work/cust-ge.env
+
+cbox run ge -- sh -c 'echo $GIT_CONFIG_GLOBAL $GH_CONFIG_DIR $COPILOT_HOME'
+#+end_src
+
+=--project [DIR]= mounts =DIR= (default =~/project=) read-write at =/home/<user>/project=.  =--env-file FILE= parses simple =export KEY=VALUE= lines (quotes, comments, and bare assignments also work; =~=, =$HOME= and =${HOME}= are rewritten to the box home) and is repeatable.  The parsed values are stored in the box config, so =cbox run= sees them too.  It is parsed, not sourced: shell command substitution is rejected.  For example, an env file setting =GIT_CONFIG_GLOBAL=, =GH_CONFIG_DIR= and =COPILOT_HOME= to paths under =~/project= gives git, gh and Copilot their own auth state inside the box.
+
+=--bdrun= proxies =git= and =gh= to the host, where they use your host credentials rather than the mounted project volume — pick whichever auth path you actually want.
+
 ** Host commands without host keys (bdrun)
 
 Build the bridge once:
@@ -92,7 +110,7 @@ cbox run dev -- gh pr list
 
 ** What cbox refuses to mount by default
 
-No =$HOME=, no ancestors of =$HOME=, no =/=, and no overlap with secret trees (=~/.ssh=, =~/.gnupg=, =~/.aws=, =~/.kube=, =~/.docker=, =~/.config/gcloud=, =~/.netrc=, =~/.git-credentials=, =~/.config/bdrun=, =~/.bdrun=).  Override per invocation with =--allow-home= (still refuses =/=).  Host env vars are not inherited; only =--env= and group env are passed.
+No =$HOME=, no ancestors of =$HOME=, no =/=, and no overlap with secret trees (=~/.ssh=, =~/.gnupg=, =~/.aws=, =~/.kube=, =~/.docker=, =~/.config/gcloud=, =~/.netrc=, =~/.git-credentials=, =~/.config/bdrun=, =~/.bdrun=).  Override per invocation with =--allow-home= (still refuses =/=).  Host env vars are not inherited; only =--env=, group env, and parsed =--env-file= files are passed.
 
 ** Gotchas
 
