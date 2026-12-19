@@ -20,9 +20,9 @@ ln -s "$PWD/cbox" ~/.local/bin/cbox
 #+begin_src sh
 # create a box with exactly the directories you want
 cbox create dev \
-  --rw ~/git/aardsoft/myproject \
+  --rw ~/src/myproject \
   --ro ~/docs/specs:/inputs/specs \
-  --env GIT_AUTHOR_NAME=bwachter --cpus 4 --memory 4G --network none
+  --env GIT_AUTHOR_NAME=you --cpus 4 --memory 4G --network none
 
 cbox enter dev                  # shell; cwd follows if it's inside a mount
 cbox run dev -- git status      # one command, non-interactive
@@ -38,10 +38,10 @@ Default target path for a mount is the same absolute path as on the host, so pat
 ** Share (and unshare) a directory on the fly
 
 #+begin_src sh
-cd ~/git/aardsoft/proj && cbox enter --share-cwd dev
+cd ~/src/proj && cbox enter --share-cwd dev
 cd ~/elsewhere && cbox enter --share-cwd dev
 
-cbox unshare dev ~/git/aardsoft/proj   # remove it explicitly
+cbox unshare dev ~/src/proj   # remove it explicitly
 cd ~/elsewhere && cbox unshare dev     # or: remove the mount containing cwd
 #+end_src
 
@@ -52,7 +52,7 @@ Careful: changing mounts *recreates* the container.  Apple's =container= can't a
 #+begin_src sh
 # define once
 cbox group create ai \
-  --ro ~/.pi/agent:/home/bwachter/.pi/agent --allow-home \
+  --ro ~/.config/mytool:/home/$USER/.config/mytool --allow-home \
   --env OLLAMA_BASE_URL=http://host.container.internal:11434
 
 # use at create time...
@@ -66,17 +66,39 @@ cbox group show ai
 cbox group rm ai
 #+end_src
 
-Groups are just saved mount/env presets.  They are copied into the box's config when applied, so later edits to the group don't change existing boxes.  =--allow-home= is needed when a preset touches =$HOME= or paths under =~/.pi=, =~/.ssh=, etc. — that's the explicit "yes, I meant it" flag.
+Groups are just saved mount/env presets.  They are copied into the box's config when applied, so later edits to the group don't change existing boxes.  =--allow-home= is needed when a preset touches =$HOME= or paths under =~/.ssh=, =~/.gnupg=, etc. — that's the explicit "yes, I meant it" flag.
+
+** Host commands without host keys (bdrun)
+
+Build the bridge once:
+
+#+begin_src sh
+cd /path/to/bdrun
+CGO_ENABLED=0 go build -tags socket -o ~/.local/bin/bdrun-socket ./cmd/bdrun-socket
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags socket -o ~/.local/bin/bdrun-socket-linux-arm64 ./cmd/bdrun-socket
+#+end_src
+
+=cbox= looks for =bdrun-socket= and =bdrun-socket-linux-<arch>= in =~/.local/bin=, =~/bin=, =PATH= and a sibling =../bdrun/bin= checkout; override with =CBOX_BDRUN_DAEMON= and =CBOX_BDRUN_CLIENT= if yours live elsewhere.
+
+Then let a box borrow the host's =git= / =gh= credentials without mounting them:
+
+#+begin_src sh
+cbox create dev --share-cwd --bdrun
+cbox run dev -- git push          # runs on the host, as you
+cbox run dev -- gh pr list
+#+end_src
+
+=--bdrun= proxies =git= and =gh= by default; =--bdrun-allow CMD= replaces that list, and =--bdrun-workdir DIR= picks the host directory the commands run in (default: your cwd when creating the box).  The box only gets a client binary and a symlink; the daemon keeps the keys on the host.  Host and box talk over the container bridge using =socat= — Unix sockets don't survive the virtiofs bind mount.  The allowlist is bdrun's; the box can pass any arguments to an allowed command, so think before adding one.
 
 ** What cbox refuses to mount by default
 
-No =$HOME=, no ancestors of =$HOME=, no =/=, and no overlap with secret trees (=~/.ssh=, =~/.gnupg=, =~/.pi=, =~/.claude=, =~/.config/devnode=, =~/.config/bdrun=, =~/.bdrun=, =~/.aard=, =~/.aws=, =~/.kube=, =~/.netrc=, =~/.git-credentials=).  Override per invocation with =--allow-home= (still refuses =/=).  Host env vars are not inherited; only =--env= and group env are passed.
+No =$HOME=, no ancestors of =$HOME=, no =/=, and no overlap with secret trees (=~/.ssh=, =~/.gnupg=, =~/.aws=, =~/.kube=, =~/.docker=, =~/.config/gcloud=, =~/.netrc=, =~/.git-credentials=, =~/.config/bdrun=, =~/.bdrun=).  Override per invocation with =--allow-home= (still refuses =/=).  Host env vars are not inherited; only =--env= and group env are passed.
 
 ** Gotchas
 
 - The default toolbox image has =sudo= (passwordless for your user).  If you pick a minimal image without =sudo= (base =alpine=, =opensuse/tumbleweed=), =apk add= / =zypper install= as your normal user fails; use =cbox enter --root BOX= or build/derive an image with sudo.
 - =cbox reset BOX= throws away the box rootfs and recreates it from the base image, keeping config/mounts.  Useful when a box is wedged.
-- Don't mount credentials.  If the box needs to push code or call an API on the host's behalf, the intended companion is [[file:../bdrun/README.org][bdrun]]: mount a socket and client binary, keep the keys on the host.
+- Don't mount credentials.  If the box needs to push code or call an API on the host's behalf, the intended companion is [[file:../bdrun/README.org][bdrun]]: use =--bdrun= so the keys stay on the host.
 - This is the quick-and-dirty experiment.  The real =Devnode.Sandbox= spec/backend layer comes later; this is here to learn what it should look like.
 
 Run =cbox <command> --help= for every flag.

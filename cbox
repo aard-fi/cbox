@@ -11,9 +11,14 @@ import datetime as _dt
 import json
 import os
 import pwd
+import re
+import shlex
 import shutil
+import signal
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 CONTAINER = shutil.which("container") or "/opt/homebrew/bin/container"
@@ -24,6 +29,22 @@ CFG_ROOT = Path(
 BOXES = CFG_ROOT / "boxes"
 DEFAULT_IMAGE = os.environ.get("CBOX_DEFAULT_IMAGE", "registry.opensuse.org/opensuse/toolbox:latest")
 NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+DEFAULT_BDRUN_ALLOW = ["git", "gh"]
+BDRUN_CMD_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
+# git can be talked into running arbitrary host commands; keep it boring.
+GIT_DENIED_ARGS = [
+    "^-c.*",
+    "^-C.*",
+    "^--config-env.*",
+    "^--exec-path.*",
+    "^--upload-pack.*",
+    "^--receive-pack.*",
+    "^--git-dir.*",
+    "^--work-tree.*",
+    "^--namespace.*",
+    "^--super-prefix.*",
+    "^(config|alias|submodule|filter-branch|filter-repo|rebase|bisect|difftool|mergetool|credential.*|upload-pack|receive-pack|upload-archive|shell|pager|gitk|gui|web--browse|send-email)$",
+]
 
 
 def die(msg: str, code: int = 1) -> "NoReturn":
@@ -142,16 +163,14 @@ def _near(p: Path, q: Path) -> bool:
 SENSITIVE = [
     Path.home() / ".ssh",
     Path.home() / ".gnupg",
-    Path.home() / ".pi",
-    Path.home() / ".claude",
-    Path.home() / ".config/devnode",
-    Path.home() / ".config/bdrun",
-    Path.home() / ".bdrun",
-    Path.home() / ".aard",
     Path.home() / ".aws",
     Path.home() / ".kube",
+    Path.home() / ".docker",
+    Path.home() / ".config/gcloud",
     Path.home() / ".netrc",
     Path.home() / ".git-credentials",
+    Path.home() / ".config/bdrun",
+    Path.home() / ".bdrun",
 ]
 
 
@@ -254,6 +273,430 @@ def setup_user(cfg: dict) -> None:
     save_box(cfg)
 
 
+def parse_link(spec: str) -> tuple[str, str]:
+    if "=" not in spec:
+        die(f"--link expects TARGET=SOURCE, got {spec!r}")
+    target, source = spec.split("=", 1)
+    target, source = target.strip(), source.strip()
+    if not target or not source:
+        die(f"--link expects TARGET=SOURCE, got {spec!r}")
+    return target, source
+
+
+def ensure_which_shim(cfg: dict) -> None:
+    """Create a tiny /usr/local/bin/which shim in minimal images that lack it.
+
+    Host rc files often call `which`; openSUSE toolbox and other minimal
+    images don't ship it, which leaves PATH empty when the rc script fails.
+    """
+    if not cfg.get("links"):
+        return
+    cid = cid_for(cfg["name"])
+    script = (
+        "if [ ! -x /usr/local/bin/which ]; then "
+        "mkdir -p /usr/local/bin && "
+        "printf '#!/bin/sh\\ncommand -v \"$1\" 2>/dev/null\\n' > /usr/local/bin/which && "
+        "chmod 755 /usr/local/bin/which; fi"
+    )
+    run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", script], capture_output=True)
+
+
+def ensure_links(cfg: dict) -> None:
+    """Create configured symlinks inside the running box (targets relative to box home)."""
+    links = cfg.get("links") or {}
+    if not links:
+        return
+    cid = cid_for(cfg["name"])
+    parts: list[str] = []
+    for target, source in links.items():
+        t = target if target.startswith("/") else f"{cfg['home']}/{target}"
+        s = source if source.startswith("/") else f"{cfg['home']}/{source}"
+        tdir = os.path.dirname(t)
+        steps: list[str] = []
+        if tdir and tdir != cfg["home"]:
+            steps.append(f"mkdir -p {shlex.quote(tdir)}")
+        steps.append(f"ln -sfn {shlex.quote(s)} {shlex.quote(t)}")
+        parts.append(" && ".join(steps))
+    script = " && ".join(parts)
+    p = run([CONTAINER, "exec", "-u", cfg["user"], "-e", f"HOME={cfg['home']}", cid, "sh", "-c", script],
+            capture_output=True, text=True)
+    if p.returncode != 0:
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        die(f"failed to create links in {cid}")
+
+
+def bdrun_state_dir(name: str) -> Path:
+    slug = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in name.lower()) or "box"
+    return CFG_ROOT / "bdrun" / slug
+
+
+def _is_macho(path: Path) -> bool:
+    try:
+        return path.read_bytes()[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+    except OSError:
+        return False
+
+
+def _is_elf(path: Path) -> bool:
+    try:
+        return path.read_bytes()[:4] == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def _bdrun_bin_dirs() -> list[Path]:
+    return [Path.home() / ".local" / "bin", Path.home() / "bin"]
+
+
+def _bdrun_repo_root() -> Path | None:
+    p = Path(__file__).resolve().parent.parent / "bdrun"
+    return p if p.is_dir() else None
+
+
+def _bdrun_client_candidates(arch: str) -> list[Path]:
+    cands: list[Path] = []
+    for d in _bdrun_bin_dirs():
+        cands += [d / f"bdrun-socket-linux-{arch}", d / "bdrun-socket"]
+    repo = _bdrun_repo_root()
+    if repo:
+        cands += [repo / "bin" / f"bdrun-socket-linux-{arch}", repo / "bin" / f"linux-{arch}" / "bdrun-socket"]
+    p = shutil.which(f"bdrun-socket-linux-{arch}")
+    if p:
+        cands.append(Path(p))
+    return cands
+
+
+def find_bdrun_host_bin() -> Path:
+    env = os.environ.get("CBOX_BDRUN_DAEMON")
+    cands: list[str | None] = [env] if env else []
+    cands += [str(d / "bdrun-socket") for d in _bdrun_bin_dirs()]
+    repo = _bdrun_repo_root()
+    if repo:
+        cands += [
+            str(repo / "bin" / "bdrun-socket"),
+            str(repo / "bin" / "darwin-arm64" / "bdrun-socket"),
+            str(repo / "bin" / "darwin-amd64" / "bdrun-socket"),
+            str(repo / "bin" / "bdrun-socket-darwin-arm64"),
+            str(repo / "bin" / "bdrun-socket-darwin-amd64"),
+        ]
+    cands += [shutil.which("bdrun-socket")]
+    for raw in cands:
+        if not raw:
+            continue
+        p = Path(raw).expanduser()
+        if p.is_file() and os.access(p, os.X_OK) and (_is_macho(p) or env):
+            return p
+    die("bdrun host daemon not found; install bdrun-socket in ~/.local/bin, ~/bin, or PATH (or set CBOX_BDRUN_DAEMON)")
+
+
+def find_bdrun_linux_client(cid: str) -> Path:
+    env = os.environ.get("CBOX_BDRUN_CLIENT")
+    if env:
+        p = Path(env).expanduser()
+        if p.is_file():
+            return p
+        die(f"CBOX_BDRUN_CLIENT is not a file: {env}")
+    p = run([CONTAINER, "exec", cid, "uname", "-m"], capture_output=True, text=True)
+    mach = (p.stdout or "").strip().splitlines()[-1] if (p.stdout or "").strip() else "aarch64"
+    arch = "arm64" if mach in ("aarch64", "arm64") else "amd64" if mach in ("x86_64", "amd64") else mach
+    for cand in _bdrun_client_candidates(arch):
+        if cand.is_file() and _is_elf(cand):
+            return cand
+    die(f"bdrun Linux/{arch} client not found; install bdrun-socket-linux-{arch} in ~/.local/bin, ~/bin, or PATH (or set CBOX_BDRUN_CLIENT)")
+
+
+def validate_bdrun_tools() -> None:
+    find_bdrun_host_bin()
+    if not shutil.which("socat"):
+        die("bdrun bridge needs socat on the host (brew install socat or use your nix profile)")
+    env = os.environ.get("CBOX_BDRUN_CLIENT")
+    if env:
+        if not Path(env).expanduser().is_file():
+            die(f"CBOX_BDRUN_CLIENT is not a file: {env}")
+        return
+    for arch in ("arm64", "amd64"):
+        for cand in _bdrun_client_candidates(arch):
+            if cand.is_file() and _is_elf(cand):
+                return
+    die("bdrun Linux client not found; install bdrun-socket-linux-<arch> in ~/.local/bin, ~/bin, or PATH (or set CBOX_BDRUN_CLIENT)")
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def bdrun_gateway(cid: str) -> str:
+    p = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", "awk '/^nameserver/{print $2; exit}' /etc/resolv.conf"],
+            capture_output=True, text=True)
+    for line in (p.stdout or "").splitlines():
+        ip = line.strip()
+        if re.match(r"^\d+\.\d+\.\d+\.\d+$", ip):
+            return ip
+    die(f"could not determine host gateway for {cid} (no nameserver in /etc/resolv.conf)")
+
+
+def free_tcp_port(bind_ip: str) -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((bind_ip, 0))
+        return int(s.getsockname()[1])
+
+
+def write_bdrun_daemon_config(cfg: dict, state_dir: Path, daemon_sock: Path, port: int, gateway: str, socat: str) -> None:
+    allow = cfg["bdrun"]["allow"]
+    workdir = cfg["bdrun"]["workdir"]
+    lines = [
+        "transport:",
+        "  type: socket",
+        f"  address: {json.dumps(str(daemon_sock))}",
+        "execution:",
+        f"  working_dir: {json.dumps(str(workdir))}",
+        "  timeout: 5m",
+        "  allowed_commands:",
+    ]
+    for cmd in allow:
+        lines += [
+            f"    - command: {json.dumps(cmd)}",
+            "      regex: false",
+            '      allowed_args: [".*"]',
+            "      allow_pty: true",
+        ]
+        if cmd == "git":
+            lines.append("      denied_args:")
+            for pat in GIT_DENIED_ARGS:
+                lines.append(f"        - {json.dumps(pat)}")
+    lines += [
+        "  allowed_env_vars:",
+        '    - "PATH"',
+        '    - "HOME"',
+        '    - "USER"',
+        '    - "TERM"',
+        "  pty:",
+        "    enabled: true",
+        "    term: xterm-256color",
+        "    default_rows: 24",
+        "    default_cols: 80",
+        "security:",
+        "  socket_permissions:",
+        "    required_mode: 0600",
+        "    warn_only: false",
+        "  tls:",
+        "    enabled: false",
+        "  auth:",
+        "    type: none",
+        "logging:",
+        "  level: info",
+        "  format: text",
+        f"  output: {json.dumps(str(state_dir / 'daemon.log'))}",
+        "hooks:",
+        "  post_start:",
+        f"    - command: {json.dumps(socat)}",
+        "      args:",
+        f"        - {json.dumps(f'TCP-LISTEN:{port},bind={gateway},reuseaddr,fork')}",
+        f"        - {json.dumps(f'UNIX-CONNECT:{daemon_sock}')}",
+        '      description: "TCP bridge for cbox container"',
+    ]
+    (state_dir / "daemon.yaml").write_text("\n".join(lines) + "\n")
+
+
+def stop_bdrun_daemon(cfg: dict) -> None:
+    if not cfg.get("bdrun"):
+        return
+    state_dir = bdrun_state_dir(cfg["name"])
+    state_file = state_dir / "state.json"
+    if not state_file.exists():
+        return
+    try:
+        state = json.loads(state_file.read_text())
+        pid = int(state.get("pid") or 0)
+    except Exception:
+        pid = 0
+    if pid and _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(20):
+            if not _pid_alive(pid):
+                break
+            time.sleep(0.1)
+        if _pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    state_file.unlink(missing_ok=True)
+    (state_dir / "bdrun.sock").unlink(missing_ok=True)
+
+
+def ensure_bdrun_daemon(cfg: dict) -> dict:
+    """Start (or reuse) the host-side bdrun daemon and return its connection info."""
+    cid = cid_for(cfg["name"])
+    name = cfg["name"]
+    state_dir = bdrun_state_dir(name)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    state_file = state_dir / "state.json"
+    workdir = str(cfg["bdrun"]["workdir"])
+    if not Path(workdir).is_dir():
+        die(f"bdrun working directory does not exist on host: {workdir}")
+    host_bin = find_bdrun_host_bin()
+    socat = shutil.which("socat") or ""
+    if not socat:
+        die("bdrun bridge needs socat on the host")
+    daemon_sock = (state_dir / "bdrun.sock").resolve()
+
+    existing = None
+    if state_file.exists():
+        try:
+            existing = json.loads(state_file.read_text())
+        except Exception:
+            existing = None
+    if existing:
+        pid = int(existing.get("pid") or 0)
+        if (
+            pid
+            and _pid_alive(pid)
+            and daemon_sock.exists()
+            and existing.get("workdir") == workdir
+            and existing.get("gateway")
+            and existing.get("port")
+        ):
+            return existing
+        stop_bdrun_daemon(cfg)
+
+    gateway = bdrun_gateway(cid)
+    port = free_tcp_port(gateway)
+    host_dir = state_dir / "host"
+    host_dir.mkdir(parents=True, exist_ok=True)
+    host_link = host_dir / "bdrun-socket"
+    if host_link.exists() or host_link.is_symlink():
+        host_link.unlink()
+    host_link.symlink_to(host_bin)
+    write_bdrun_daemon_config(cfg, state_dir, daemon_sock, port, gateway, socat)
+    log_file = state_dir / "daemon.log"
+    with open(log_file, "wb") as lf:
+        proc = subprocess.Popen(
+            [str(host_link), "daemon", "--config", str(state_dir / "daemon.yaml")],
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    state = {
+        "pid": proc.pid,
+        "port": port,
+        "gateway": gateway,
+        "workdir": workdir,
+        "socket": str(daemon_sock),
+        "started": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    state_file.write_text(json.dumps(state, indent=2) + "\n")
+    for _ in range(50):
+        if daemon_sock.exists() and _pid_alive(proc.pid):
+            return state
+        if not _pid_alive(proc.pid):
+            break
+        time.sleep(0.1)
+    try:
+        tail = log_file.read_text(errors="replace")[-2000:]
+    except OSError:
+        tail = ""
+    stop_bdrun_daemon(cfg)
+    die("bdrun daemon failed to start" + (f"; log:\n{tail}" if tail else ""))
+
+
+def install_bdrun_in_box(cfg: dict, state: dict, client_bin: Path) -> None:
+    cid = cid_for(cfg["name"])
+    user = cfg["user"]
+    home = cfg["home"]
+    allow = cfg["bdrun"]["allow"]
+    port = state["port"]
+    gateway = state["gateway"]
+
+    p = run([CONTAINER, "exec", "-u", user, cid, "sh", "-c", "command -v socat >/dev/null 2>&1"], capture_output=True)
+    if p.returncode != 0:
+        die(f"box {cid} lacks socat; bdrun's in-box bridge needs it (install socat in the image/box)")
+
+    size = client_bin.stat().st_size
+    check = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c",
+                 f"test -x /usr/local/bin/bdrun-socket && [ \"$(stat -c %s /usr/local/bin/bdrun-socket 2>/dev/null || echo 0)\" = {size} ]"],
+                capture_output=True)
+    if check.returncode != 0:
+        cp = run([CONTAINER, "exec", "-u", "root", "-i", cid, "sh", "-c",
+                  "mkdir -p /usr/local/bin && cat > /tmp/.cbox-bdrun-socket && chmod 755 /tmp/.cbox-bdrun-socket && mv /tmp/.cbox-bdrun-socket /usr/local/bin/bdrun-socket"],
+                 input=client_bin.read_bytes(), capture_output=True)
+        if cp.returncode != 0:
+            if cp.stderr:
+                sys.stderr.buffer.write(cp.stderr)
+            die(f"failed to install bdrun client into {cid}")
+
+    links = " && ".join(f"ln -sfn bdrun-socket /usr/local/bin/{shlex.quote(cmd)}" for cmd in allow)
+    if links:
+        p = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", links], capture_output=True, text=True)
+        if p.returncode != 0:
+            if p.stderr:
+                sys.stderr.write(p.stderr)
+            die(f"failed to install bdrun command symlinks in {cid}")
+
+    inside_sock = f"/tmp/cbox-bdrun-{port}.sock"
+    client_cfg = "\n".join([
+        "transport:",
+        "  type: socket",
+        f"  address: {json.dumps(inside_sock)}",
+        "  options: {}",
+        "security:",
+        "  tls:",
+        "    enabled: false",
+        "  auth:",
+        "    type: none",
+        "logging:",
+        "  level: warn",
+        "  format: text",
+        "  output: stderr",
+    ]) + "\n"
+    script = (
+        f"sock={shlex.quote(inside_sock)}; "
+        "if [ -S \"$sock\" ] && socat -u -t 1 OPEN:/dev/null UNIX-CONNECT:\"$sock\" >/dev/null 2>&1; then exit 0; fi; "
+        "rm -f \"$sock\"; "
+        f"nohup socat UNIX-LISTEN:{shlex.quote(inside_sock)},fork TCP-CONNECT:{gateway}:{port} "
+        f">/tmp/cbox-bdrun-relay-{port}.log 2>&1 </dev/null &"
+    )
+    p = run([CONTAINER, "exec", "-u", user, cid, "sh", "-c", script], capture_output=True, text=True)
+    if p.returncode != 0:
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        die(f"failed to start bdrun relay in {cid}")
+    for _ in range(20):
+        chk = run([CONTAINER, "exec", "-u", user, cid, "sh", "-c", f"test -S {shlex.quote(inside_sock)}"],
+                  capture_output=True)
+        if chk.returncode == 0:
+            break
+        time.sleep(0.1)
+    else:
+        die(f"bdrun relay socket {inside_sock} did not appear in {cid}")
+    p = run([CONTAINER, "exec", "-u", user, "-e", f"HOME={home}", "-i", cid, "sh", "-c",
+             'mkdir -p "$HOME/.config/bdrun" && cat > "$HOME/.config/bdrun/client.yaml"'],
+            input=client_cfg.encode(), capture_output=True)
+    if p.returncode != 0:
+        if p.stderr:
+            sys.stderr.buffer.write(p.stderr)
+        die(f"failed to write bdrun client config in {cid}")
+
+
+def ensure_bdrun(cfg: dict) -> None:
+    if not cfg.get("bdrun"):
+        return
+    state = ensure_bdrun_daemon(cfg)
+    cid = cid_for(cfg["name"])
+    client_bin = find_bdrun_linux_client(cid)
+    install_bdrun_in_box(cfg, state, client_bin)
+
+
 def ensure_running(cfg: dict) -> None:
     cid = cid_for(cfg["name"])
     states = container_states()
@@ -267,6 +710,9 @@ def ensure_running(cfg: dict) -> None:
                 sys.stderr.write(p.stderr)
             die(f"failed to start {cid}")
     setup_user(cfg)
+    ensure_which_shim(cfg)
+    ensure_links(cfg)
+    ensure_bdrun(cfg)
 
 
 def mount_flags(cfg: dict) -> list[str]:
@@ -480,16 +926,42 @@ def cmd_create(ns: argparse.Namespace) -> int:
         k, v = e.split("=", 1)
         own_env[k] = v
 
+    own_links: dict[str, str] = {}
+    for spec in getattr(ns, "link", []) or []:
+        target, source = parse_link(spec)
+        own_links[target] = source
+
+    bdrun_allow = list(getattr(ns, "bdrun_allow", []) or [])
+    bdrun_cfg = None
+    if getattr(ns, "bdrun", False) or bdrun_allow:
+        allow = list(dict.fromkeys(bdrun_allow or DEFAULT_BDRUN_ALLOW))
+        for cmd in allow:
+            if not BDRUN_CMD_RE.match(cmd):
+                die(f"invalid bdrun command name: {cmd!r}")
+        raw_workdir = getattr(ns, "bdrun_workdir", None)
+        if raw_workdir:
+            workdir = os.path.abspath(os.path.expanduser(raw_workdir))
+        else:
+            _, logical = host_cwd_paths()
+            workdir = str(logical)
+        if not os.path.isdir(workdir):
+            die(f"bdrun working directory does not exist: {workdir}")
+        validate_bdrun_tools()
+        bdrun_cfg = {"allow": allow, "workdir": workdir}
+
     group_names = list(getattr(ns, "group", []) or [])
     group_mounts: list[dict] = []
     group_env: dict[str, str] = {}
+    group_links: dict[str, str] = {}
     for gname in group_names:
         g = load_group(gname)
         group_mounts += [dict(m) for m in g.get("mounts", [])]
         group_env.update(g.get("env") or {})
+        group_links.update(g.get("links") or {})
     mounts = group_mounts + own_mounts
     validate_mounts(mounts)
     env = {**group_env, **own_env}
+    links = {**group_links, **own_links}
 
     try:
         host_pw = pwd.getpwuid(os.getuid())
@@ -511,6 +983,8 @@ def cmd_create(ns: argparse.Namespace) -> int:
         "network": ns.network,
         "shell": ns.shell,
         "groups": list(dict.fromkeys(group_names)),
+        "links": links,
+        "bdrun": bdrun_cfg,
         "user": user,
         "uid": uid,
         "gid": gid,
@@ -540,6 +1014,12 @@ def cmd_create(ns: argparse.Namespace) -> int:
             print(f"  {m['mode']:2}  {m['from']} -> {m['to']}")
     else:
         print("mounts: none (only the box's own rootfs is writable)")
+    if links:
+        print("links:")
+        for target, source in links.items():
+            print(f"  {target} -> {source}")
+    if bdrun_cfg:
+        print(f"bdrun: host commands {', '.join(bdrun_cfg['allow'])} (workdir {bdrun_cfg['workdir']})")
     print("no host directories (in particular $HOME) are mounted unless listed above")
     if ns.network == "none":
         print("network: none (loopback only)")
@@ -549,6 +1029,8 @@ def cmd_create(ns: argparse.Namespace) -> int:
             if p.stderr:
                 sys.stderr.write(p.stderr)
             die(f"created box {name}, but failed to start {cid}")
+        if bdrun_cfg:
+            ensure_running(cfg)
         print(f"started; enter with: cbox enter {name}")
     else:
         print(f"not started; start with: cbox start {name}")
@@ -564,7 +1046,9 @@ def cmd_start(ns: argparse.Namespace) -> int:
 
 def cmd_stop(ns: argparse.Namespace) -> int:
     cfg = load_box(ns.name)
-    return run([CONTAINER, "stop", cid_for(cfg["name"])]).returncode
+    rc = run([CONTAINER, "stop", cid_for(cfg["name"])]).returncode
+    stop_bdrun_daemon(cfg)
+    return rc
 
 
 def cmd_enter(ns: argparse.Namespace) -> int:
@@ -600,14 +1084,16 @@ def cmd_ls(ns: argparse.Namespace) -> int:
         cid = cid_for(name)
         st = states.get(cid, "missing")
         groups = ",".join(cfg.get("groups") or []) or "-"
-        rows.append((name, cfg.get("image", "?"), st, groups, cfg.get("mounts", [])))
-    w0 = max(len(r[0]) for r in rows + [("NAME", "", "", "", [])])
-    w1 = max(len(r[1]) for r in rows + [("", "IMAGE", "", "", [])])
-    w2 = max(len(r[2]) for r in rows + [("", "", "STATE", "", [])])
-    w3 = max(len(r[3]) for r in rows + [("", "", "", "GROUPS", [])])
-    print(f"{'NAME':<{w0}}  {'IMAGE':<{w1}}  {'STATE':<{w2}}  {'GROUPS':<{w3}}")
-    for name, image, st, groups, mounts in rows:
-        print(f"{name:<{w0}}  {image:<{w1}}  {st:<{w2}}  {groups:<{w3}}")
+        bdrun = ",".join((cfg.get("bdrun") or {}).get("allow") or []) or "-"
+        rows.append((name, cfg.get("image", "?"), st, groups, bdrun, cfg.get("mounts", [])))
+    w0 = max(len(r[0]) for r in rows + [("NAME", "", "", "", "", [])])
+    w1 = max(len(r[1]) for r in rows + [("", "IMAGE", "", "", "", [])])
+    w2 = max(len(r[2]) for r in rows + [("", "", "STATE", "", "", [])])
+    w3 = max(len(r[3]) for r in rows + [("", "", "", "GROUPS", "", [])])
+    w4 = max(len(r[4]) for r in rows + [("", "", "", "", "BDRUN", [])])
+    print(f"{'NAME':<{w0}}  {'IMAGE':<{w1}}  {'STATE':<{w2}}  {'GROUPS':<{w3}}  {'BDRUN':<{w4}}")
+    for name, image, st, groups, bdrun, mounts in rows:
+        print(f"{name:<{w0}}  {image:<{w1}}  {st:<{w2}}  {groups:<{w3}}  {bdrun:<{w4}}")
         for m in mounts:
             path = m["from"] if m["from"] == m["to"] else f"{m['from']} -> {m['to']}"
             print(f"    {m['mode']:2}  {path}")
@@ -620,6 +1106,19 @@ def cmd_info(ns: argparse.Namespace) -> int:
     states = container_states()
     print(json.dumps(cfg, indent=2))
     print(f"container: {cid} ({states.get(cid, 'missing')})")
+    bd = cfg.get("bdrun")
+    if bd:
+        state_file = bdrun_state_dir(cfg["name"]) / "state.json"
+        daemon = "stopped"
+        if state_file.exists():
+            try:
+                st = json.loads(state_file.read_text())
+                pid = int(st.get("pid") or 0)
+                if pid and _pid_alive(pid):
+                    daemon = f"running (pid {pid}, port {st.get('port')}, gateway {st.get('gateway')})"
+            except Exception:
+                pass
+        print(f"bdrun: allow={','.join(bd['allow'])} workdir={bd['workdir']} daemon={daemon}")
     return 0
 
 
@@ -678,12 +1177,17 @@ def cmd_group_create(ns: argparse.Namespace) -> int:
             die(f"--env expects KEY=VALUE, got {e!r}")
         k, v = e.split("=", 1)
         env[k] = v
+    links: dict[str, str] = {}
+    for spec in getattr(ns, "link", []) or []:
+        target, source = parse_link(spec)
+        links[target] = source
     if allow_home:
         print("cbox: warning: --allow-home: group preset may mount home/secret paths", file=sys.stderr)
     g = {
         "name": name,
         "mounts": mounts,
         "env": env,
+        "links": links,
         "created": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     save_group(g)
@@ -692,6 +1196,8 @@ def cmd_group_create(ns: argparse.Namespace) -> int:
         print(f"  {m['mode']:2}  {m['from']} -> {m['to']}")
     if env:
         print("  env: " + ", ".join(f"{k}={v}" for k, v in env.items()))
+    for target, source in links.items():
+        print(f"  link {target} -> {source}")
     return 0
 
 
@@ -707,6 +1213,8 @@ def cmd_group_ls(ns: argparse.Namespace) -> int:
             print(f"    {m['mode']:2}  {path}")
         for k, v in (g.get("env") or {}).items():
             print(f"    env {k}={v}")
+        for target, source in (g.get("links") or {}).items():
+            print(f"    link {target} -> {source}")
     return 0
 
 
@@ -744,9 +1252,19 @@ def cmd_group_apply(ns: argparse.Namespace) -> int:
         if k not in env:
             env[k] = v
             env_added = True
+    links = dict(cfg.get("links") or {})
+    added_links: dict[str, str] = {}
+    for target, source in (g.get("links") or {}).items():
+        if target in links:
+            if links[target] != source:
+                die(f"link conflict for {target}: box has {links[target]}, group {ns.group} has {source}")
+            continue
+        links[target] = source
+        added_links[target] = source
     new_cfg = dict(cfg)
     new_cfg["mounts"] = mounts
     new_cfg["env"] = env
+    new_cfg["links"] = links
     groups = list(cfg.get("groups") or [])
     if ns.group not in groups:
         groups.append(ns.group)
@@ -755,6 +1273,12 @@ def cmd_group_apply(ns: argparse.Namespace) -> int:
         print(f"cbox: applying group {ns.group}: adding {len(added_mounts)} mount(s) (recreating container, rootfs preserved)", file=sys.stderr)
         recreate_container(new_cfg)
     save_box(new_cfg)
+    if added_links:
+        if container_states().get(cid_for(cfg["name"])) == "running":
+            ensure_which_shim(new_cfg)
+            ensure_links(new_cfg)
+        else:
+            print("links will be created on next start/enter", file=sys.stderr)
     print(f"applied group {ns.group} to box {cfg['name']}")
     return 0
 
@@ -763,12 +1287,14 @@ def cmd_rm(ns: argparse.Namespace) -> int:
     cfg = load_box(ns.name)
     cid = cid_for(cfg["name"])
     run([CONTAINER, "stop", cid], capture_output=True)
+    stop_bdrun_daemon(cfg)
     p = run([CONTAINER, "rm", cid], capture_output=True, text=True)
     # a missing container is fine
     if p.returncode != 0 and "not found" not in (p.stderr or "").lower() and "no such" not in (p.stderr or "").lower():
         sys.stderr.write(p.stderr or "")
     slug = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in cfg["name"].lower()) or "box"
     run([CONTAINER, "image", "rm", f"cbox-snap-{slug}:latest"], capture_output=True)
+    shutil.rmtree(bdrun_state_dir(cfg["name"]), ignore_errors=True)
     box_path(cfg["name"]).unlink(missing_ok=True)
     print(f"removed box {cfg['name']}")
     return 0
@@ -780,6 +1306,7 @@ def cmd_reset(ns: argparse.Namespace) -> int:
     cid = cid_for(cfg["name"])
     ensure_service()
     run([CONTAINER, "stop", cid], capture_output=True)
+    stop_bdrun_daemon(cfg)
     p = run([CONTAINER, "rm", cid], capture_output=True, text=True)
     if p.returncode != 0 and "not found" not in (p.stderr or "").lower() and "no such" not in (p.stderr or "").lower():
         if p.stderr:
@@ -811,11 +1338,15 @@ def main() -> int:
     p.add_argument("--rw", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-write (repeatable)")
     p.add_argument("--ro", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-only (repeatable)")
     p.add_argument("--env", action="append", default=[], metavar="K=V", help="set an env var inside the box (repeatable; overrides group env)")
+    p.add_argument("--link", action="append", default=[], metavar="TARGET=SOURCE", help="create/overwrite a symlink inside the box (target relative to home; repeatable)")
     p.add_argument("--cpus", help="number of CPUs (default: container default)")
     p.add_argument("--memory", help="memory limit, e.g. 4G (default: container default)")
     p.add_argument("--network", choices=["default", "none"], default="default", help="network mode; none = loopback only")
     p.add_argument("--shell", help="shell to run when entering (default: auto bash/sh)")
     p.add_argument("--share-cwd", action="store_true", help="bind-mount the current directory rw")
+    p.add_argument("--bdrun", action="store_true", help="proxy allowed host commands into the box via bdrun (default: git,gh)")
+    p.add_argument("--bdrun-allow", action="append", default=[], metavar="CMD", help="host command to allow through bdrun (repeatable; implies --bdrun and replaces defaults)")
+    p.add_argument("--bdrun-workdir", metavar="DIR", help="host working directory for proxied commands (default: current directory)")
     p.add_argument("--allow-home", action="store_true", help="allow mounting $HOME, its ancestors, or secret paths (explicit opt-in)")
     p.add_argument("--no-start", action="store_true", help="create the container but do not start it")
     p.set_defaults(func=cmd_create)
@@ -856,6 +1387,7 @@ def main() -> int:
     p.add_argument("--rw", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-write (repeatable)")
     p.add_argument("--ro", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-only (repeatable)")
     p.add_argument("--env", action="append", default=[], metavar="K=V", help="default env var (repeatable)")
+    p.add_argument("--link", action="append", default=[], metavar="TARGET=SOURCE", help="symlink inside boxes using the group (target relative to home; repeatable)")
     p.add_argument("--allow-home", action="store_true", help="allow mounting $HOME, its ancestors, or secret paths in the preset")
     p.set_defaults(func=cmd_group_create)
     p = gsub.add_parser("ls", help="list group presets"); p.set_defaults(func=cmd_group_ls)
