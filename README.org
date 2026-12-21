@@ -116,6 +116,7 @@ No =$HOME=, no ancestors of =$HOME=, no =/=, and no overlap with secret trees (=
 
 - The default toolbox image has =sudo= (passwordless for your user).  If you pick a minimal image without =sudo= (base =alpine=, =opensuse/tumbleweed=), =apk add= / =zypper install= as your normal user fails; use =cbox enter --root BOX= or build/derive an image with sudo.
 - =cbox reset BOX= throws away the box rootfs and recreates it from the base image, keeping config/mounts.  Useful when a box is wedged.
+- If DNS fails inside a box (=Could not resolve host=) while raw IP connectivity works, Apple's default network DNS proxy is wedged; create the box with =--dns IP= (repeatable), e.g. your host resolver from =scutil --dns= or a public resolver.  Existing boxes need to be recreated with the flag.
 - Don't mount credentials.  If the box needs to push code or call an API on the host's behalf, the intended companion is [[file:../bdrun/README.org][bdrun]]: use =--bdrun= so the keys stay on the host.
 - This is the quick-and-dirty experiment.  The real =Devnode.Sandbox= spec/backend layer comes later; this is here to learn what it should look like.
 

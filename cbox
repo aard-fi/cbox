@@ -846,6 +846,9 @@ def create_container_cmd(cfg: dict, image: str | None = None, cid: str | None = 
         cmd += ["--memory", cfg["memory"]]
     if cfg.get("network") == "none":
         cmd += ["--network", "none"]
+    else:
+        for dns in cfg.get("dns") or []:
+            cmd += ["--dns", dns]
     cmd += env_flags(cfg)
     cmd += mount_flags(cfg)
     cmd += ["--entrypoint", "/bin/sh", image or cfg["image"], "-c", "exec sleep 2147483647"]
@@ -1045,6 +1048,7 @@ def cmd_create(ns: argparse.Namespace) -> int:
         "mounts": mounts,
         "env": env,
         "network": ns.network,
+        "dns": list(getattr(ns, "dns", []) or []),
         "shell": ns.shell,
         "groups": list(dict.fromkeys(group_names)),
         "links": links,
@@ -1091,6 +1095,8 @@ def cmd_create(ns: argparse.Namespace) -> int:
     print("no host directories (in particular $HOME) are mounted unless listed above")
     if ns.network == "none":
         print("network: none (loopback only)")
+    elif ns.dns:
+        print("dns: " + ", ".join(ns.dns))
     if not ns.no_start:
         p = run([CONTAINER, "start", cid], capture_output=True, text=True)
         if p.returncode != 0:
@@ -1419,6 +1425,7 @@ def main() -> int:
     p.add_argument("--cpus", help="number of CPUs (default: container default)")
     p.add_argument("--memory", help="memory limit, e.g. 4G (default: container default)")
     p.add_argument("--network", choices=["default", "none"], default="default", help="network mode; none = loopback only")
+    p.add_argument("--dns", action="append", default=[], metavar="IP", help="DNS nameserver for the box (repeatable; default: container network DNS proxy)")
     p.add_argument("--shell", help="shell to run when entering (default: auto bash/sh)")
     p.add_argument("--share-cwd", action="store_true", help="bind-mount the current directory rw")
     p.add_argument("--bdrun", action="store_true", help="proxy allowed host commands into the box via bdrun (default: git,gh)")
