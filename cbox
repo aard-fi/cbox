@@ -1077,7 +1077,8 @@ def create_container_cmd(cfg: dict, image: str | None = None, cid: str | None = 
             cmd += ["--dns", dns]
     cmd += env_flags(cfg)
     cmd += mount_flags(cfg)
-    cmd += ["--entrypoint", "/bin/sh", image or cfg["image"], "-c", "exec sleep 2147483647"]
+    entrypoint = cfg.get("entrypoint") or "exec sleep 2147483647"
+    cmd += ["--entrypoint", "/bin/sh", image or cfg["image"], "-c", entrypoint]
     return cmd
 
 
@@ -1309,6 +1310,7 @@ def cmd_create(ns: argparse.Namespace) -> int:
         "network": ns.network,
         "dns": list(getattr(ns, "dns", []) or []),
         "shell": ns.shell,
+        "entrypoint": ns.entrypoint,
         "groups": list(dict.fromkeys(group_names)),
         "links": links,
         "bdrun": bdrun_cfg,
@@ -1348,6 +1350,8 @@ def cmd_create(ns: argparse.Namespace) -> int:
         print("links:")
         for target, source in links.items():
             print(f"  {target} -> {source}")
+    if ns.entrypoint:
+        print(f"entrypoint: {ns.entrypoint}")
     if relays:
         print("relays: " + ", ".join(f"{r['port']}->127.0.0.1:{r['target_port']}" for r in relays))
     if bdrun_cfg:
@@ -1476,6 +1480,8 @@ def cmd_info(ns: argparse.Namespace) -> int:
         print(f"project: {project['from']} -> {project['to']}")
     if cfg.get("env_files"):
         print("env files: " + ", ".join(cfg["env_files"]))
+    if cfg.get("entrypoint"):
+        print(f"entrypoint: {cfg['entrypoint']}")
     return 0
 
 
@@ -1770,6 +1776,7 @@ def main() -> int:
     p.add_argument("--network", choices=["default", "none"], default="default", help="network mode; none = loopback only")
     p.add_argument("--dns", action="append", default=[], metavar="IP", help="DNS nameserver for the box (repeatable; default: container network DNS proxy)")
     p.add_argument("--shell", help="shell to run when entering (default: auto bash/sh)")
+    p.add_argument("--entrypoint", metavar="CMD", help="shell command run as the container init process (default: exec sleep 2147483647)")
     p.add_argument("--share-cwd", action="store_true", help="bind-mount the current directory rw")
     p.add_argument("--relay", action="append", default=[], metavar="PORT[:TARGET_PORT]", help="relay container gateway PORT to host 127.0.0.1:TARGET_PORT (repeatable)")
     p.add_argument("--bdrun", action="store_true", help="proxy allowed host commands into the box via bdrun (default: git,gh)")

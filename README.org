@@ -35,6 +35,14 @@ cbox rm dev                     # container, config, snapshot image: gone
 
 Default target path for a mount is the same absolute path as on the host, so paths inside the box match paths in your terminal.
 
+** Custom entrypoint
+
+=--entrypoint CMD= replaces the container's init command (default: =exec sleep 2147483647=).  =CMD= is passed to =/bin/sh -c=; use it to run a single long-lived process or supervisor that keeps the container alive:
+
+#+begin_src sh
+cbox create agent --entrypoint 'exec /home/you/.local/bin/start-session'
+#+end_src
+
 ** Share (and unshare) a directory on the fly
 
 #+begin_src sh
