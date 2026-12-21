@@ -30,6 +30,11 @@ BOXES = CFG_ROOT / "boxes"
 DEFAULT_IMAGE = os.environ.get("CBOX_DEFAULT_IMAGE", "registry.opensuse.org/opensuse/toolbox:latest")
 NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
 DEFAULT_BDRUN_ALLOW = ["git", "gh"]
+# PID 1 must reap orphaned children; a bare `exec sleep` leaves zombies.
+DEFAULT_ENTRYPOINT = (
+    "trap 'exit 0' TERM INT; "
+    "while :; do sleep 3600 & wait $! || :; done"
+)
 BDRUN_CMD_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
 # git can be talked into running arbitrary host commands; keep it boring.
 GIT_DENIED_ARGS = [
@@ -1077,7 +1082,7 @@ def create_container_cmd(cfg: dict, image: str | None = None, cid: str | None = 
             cmd += ["--dns", dns]
     cmd += env_flags(cfg)
     cmd += mount_flags(cfg)
-    entrypoint = cfg.get("entrypoint") or "exec sleep 2147483647"
+    entrypoint = cfg.get("entrypoint") or DEFAULT_ENTRYPOINT
     cmd += ["--entrypoint", "/bin/sh", image or cfg["image"], "-c", entrypoint]
     return cmd
 
@@ -1776,7 +1781,7 @@ def main() -> int:
     p.add_argument("--network", choices=["default", "none"], default="default", help="network mode; none = loopback only")
     p.add_argument("--dns", action="append", default=[], metavar="IP", help="DNS nameserver for the box (repeatable; default: container network DNS proxy)")
     p.add_argument("--shell", help="shell to run when entering (default: auto bash/sh)")
-    p.add_argument("--entrypoint", metavar="CMD", help="shell command run as the container init process (default: exec sleep 2147483647)")
+    p.add_argument("--entrypoint", metavar="CMD", help="shell command run as the container init process (default: reaping shell keepalive loop)")
     p.add_argument("--share-cwd", action="store_true", help="bind-mount the current directory rw")
     p.add_argument("--relay", action="append", default=[], metavar="PORT[:TARGET_PORT]", help="relay container gateway PORT to host 127.0.0.1:TARGET_PORT (repeatable)")
     p.add_argument("--bdrun", action="store_true", help="proxy allowed host commands into the box via bdrun (default: git,gh)")

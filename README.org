@@ -37,7 +37,7 @@ Default target path for a mount is the same absolute path as on the host, so pat
 
 ** Custom entrypoint
 
-=--entrypoint CMD= replaces the container's init command (default: =exec sleep 2147483647=).  =CMD= is passed to =/bin/sh -c=; use it to run a single long-lived process or supervisor that keeps the container alive:
+=--entrypoint CMD= replaces the container's init command.  =CMD= is passed to =/bin/sh -c=; use it to run a single long-lived process or supervisor that keeps the container alive.  The default is a small shell loop that stays alive and reaps orphaned children --- a bare =exec sleep= as PID 1 leaves zombies behind.  A custom entrypoint also becomes PID 1, so it should reap children or exec a real init:
 
 #+begin_src sh
 cbox create agent --entrypoint 'exec /home/you/.local/bin/start-session'
