@@ -22,6 +22,42 @@ import time
 from pathlib import Path
 
 CONTAINER = shutil.which("container") or "/opt/homebrew/bin/container"
+
+
+def find_host_tool(name: str, extra_dirs: tuple[str, ...] = ()) -> str | None:
+    """Locate a host tool even when cbox was invoked with a minimal PATH."""
+    found = shutil.which(name)
+    if found:
+        return found
+    try:
+        user = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        user = os.environ.get("USER", "")
+    candidates: list[Path] = []
+    if user:
+        candidates += [
+            Path("/etc/profiles/per-user") / user / "bin" / name,
+            Path("/nix/var/nix/profiles/per-user") / user / "profile" / "bin" / name,
+        ]
+    candidates += [
+        Path("/nix/var/nix/profiles/default/bin") / name,
+        Path("/run/current-system/sw/bin") / name,
+        Path.home() / ".nix-profile" / "bin" / name,
+        Path.home() / ".local" / "state" / "nix" / "profiles" / "profile" / "bin" / name,
+        Path("/opt/homebrew/bin") / name,
+        Path("/usr/local/bin") / name,
+        Path("/opt/local/bin") / name,
+        Path.home() / ".local" / "bin" / name,
+        Path.home() / "bin" / name,
+    ]
+    for d in extra_dirs:
+        candidates.append(Path(d) / name)
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
 CFG_ROOT = Path(
     os.environ.get("CBOX_CONFIG_DIR")
     or (Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cbox")
@@ -485,8 +521,8 @@ def find_bdrun_linux_client(cid: str) -> Path:
 
 def validate_bdrun_tools() -> None:
     find_bdrun_host_bin()
-    if not shutil.which("socat"):
-        die("bdrun bridge needs socat on the host (brew install socat or use your nix profile)")
+    if not find_host_tool("socat"):
+        die("bdrun bridge needs socat on the host (install socat or put it on PATH)")
     env = os.environ.get("CBOX_BDRUN_CLIENT")
     if env:
         if not Path(env).expanduser().is_file():
@@ -643,9 +679,9 @@ def ensure_bdrun_daemon(cfg: dict) -> dict:
     if not Path(workdir).is_dir():
         die(f"bdrun working directory does not exist on host: {workdir}")
     host_bin = find_bdrun_host_bin()
-    socat = shutil.which("socat") or ""
+    socat = find_host_tool("socat") or ""
     if not socat:
-        die("bdrun bridge needs socat on the host")
+        die("bdrun bridge needs socat on the host (install socat or put it on PATH)")
     daemon_sock = (state_dir / "bdrun.sock").resolve()
 
     existing = None
@@ -893,9 +929,9 @@ def ensure_relays(cfg: dict) -> None:
     relays = cfg.get("relays") or []
     if not relays:
         return
-    socat = shutil.which("socat")
+    socat = find_host_tool("socat")
     if not socat:
-        die("host relays need socat on the host (brew install socat or use your nix profile)")
+        die("host relays need socat on the host (install socat or put it on PATH)")
     cid = cid_for(cfg["name"])
     gateway = box_gateway(cid)
     state_dir = relay_state_dir(cfg["name"])
@@ -1718,6 +1754,27 @@ def cmd_snapshot(ns: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_recreate(ns: argparse.Namespace) -> int:
+    """Recreate a box's container in place, preserving its rootfs and applying current config/init."""
+    cfg = load_box(ns.name)
+    if getattr(ns, "default_entrypoint", False) and getattr(ns, "entrypoint", None):
+        die("use either --entrypoint or --default-entrypoint, not both")
+    changed = False
+    if getattr(ns, "default_entrypoint", False):
+        if "entrypoint" in cfg:
+            cfg.pop("entrypoint", None)
+            changed = True
+    elif getattr(ns, "entrypoint", None):
+        cfg["entrypoint"] = ns.entrypoint
+        changed = True
+    if changed:
+        save_box(cfg)
+    recreate_container(cfg)
+    ensure_running(cfg)
+    print(f"recreated box {ns.name} (rootfs preserved; init/entrypoint refreshed)")
+    return 0
+
+
 def cmd_clone(ns: argparse.Namespace) -> int:
     """Duplicate a box's config and rootfs into a new box."""
     src_name = ns.src
@@ -1834,6 +1891,12 @@ def main() -> int:
     p.add_argument("name")
     p.add_argument("tag", nargs="?", metavar="IMAGE[:TAG]", help="image reference (default: cbox-image-<box>:latest)")
     p.set_defaults(func=cmd_snapshot)
+
+    p = sub.add_parser("recreate", help="recreate a box's container in place, preserving rootfs and applying current init/config")
+    p.add_argument("name")
+    p.add_argument("--entrypoint", metavar="CMD", help="set the box entrypoint before recreating")
+    p.add_argument("--default-entrypoint", action="store_true", help="drop any custom entrypoint and use cbox's reaping default")
+    p.set_defaults(func=cmd_recreate)
 
     p = sub.add_parser("clone", help="duplicate a box (config + rootfs) into a new box")
     p.add_argument("src"); p.add_argument("dst")

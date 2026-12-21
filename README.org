@@ -35,6 +35,14 @@ cbox rm dev                     # container, config, snapshot image: gone
 
 Default target path for a mount is the same absolute path as on the host, so paths inside the box match paths in your terminal.
 
+=cbox recreate BOX= stops the container, commits its rootfs to
+=cbox-snap-<name>:latest=, recreates it with the box's current config, and
+starts it again; files and installed packages survive, running processes do
+not.  Use it to pick up the current default reaping PID 1 on an older box, or
+to apply an explicit =--entrypoint CMD=.  =--default-entrypoint= drops a custom
+entrypoint and falls back to cbox's reaping default.  Boxes with no explicit
+entrypoint just need =cbox recreate BOX=.
+
 ** Custom entrypoint
 
 =--entrypoint CMD= replaces the container's init command.  =CMD= is passed to =/bin/sh -c=; use it to run a single long-lived process or supervisor that keeps the container alive.  The default is a small shell loop that stays alive and reaps orphaned children --- a bare =exec sleep= as PID 1 leaves zombies behind.  A custom entrypoint also becomes PID 1, so it should reap children or exec a real init:
