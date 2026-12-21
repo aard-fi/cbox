@@ -762,33 +762,34 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def query_bdrun_commands(cid: str, user: str, home: str) -> list[str]:
-    """Ask the running bdrun daemon which literal commands it allows."""
-    client_cfg = f"{home}/.bdrun/client.yaml"
-    p = run([CONTAINER, "exec", "-u", user, "-e", f"HOME={home}", cid,
-             "/usr/local/bin/bdrun-socket", "commands", "--config", client_cfg, "--json"],
-            capture_output=True, text=True)
-    if p.returncode != 0:
-        msg = (p.stderr or p.stdout or "").strip()
-        die(f"failed to query bdrun commands in {cid}" + (f": {msg}" if msg else ""))
-    try:
-        data = json.loads(p.stdout)
-    except json.JSONDecodeError as exc:
-        die(f"invalid JSON from bdrun commands in {cid}: {exc}")
-    raw = data.get("commands") if isinstance(data, dict) else None
-    if not isinstance(raw, list):
-        die(f"unexpected bdrun commands response in {cid}")
+def literal_bdrun_commands(names: list[object]) -> list[str]:
     commands: list[str] = []
-    for entry in raw:
-        if not isinstance(entry, dict) or entry.get("regex"):
-            continue
-        name = entry.get("command")
+    for name in names:
         if not isinstance(name, str) or not BDRUN_CMD_RE.match(name) or name in (".", ".."):
             print(f"cbox: warning: skipping unsafe bdrun command name {name!r}", file=sys.stderr)
             continue
         if name not in commands:
             commands.append(name)
     return commands
+
+
+def run_bdrun_commands_query(cid: str, user: str, home: str, client_path: str) -> tuple[list[str] | None, str]:
+    client_cfg = f"{home}/.bdrun/client.yaml"
+    p = run([CONTAINER, "exec", "-u", user, "-e", f"HOME={home}", cid,
+             client_path, "commands", "--config", client_cfg, "--json"],
+            capture_output=True, text=True)
+    if p.returncode != 0:
+        msg = (p.stderr or p.stdout or "").strip() or f"exit status {p.returncode}"
+        return None, msg
+    try:
+        data = json.loads(p.stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"invalid JSON: {exc}"
+    raw = data.get("commands") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return None, "unexpected commands response"
+    names = [entry.get("command") for entry in raw if isinstance(entry, dict) and not entry.get("regex")]
+    return literal_bdrun_commands(names), ""
 
 
 def reconcile_bdrun_wrappers(cid: str, user: str, home: str, client_cfg_path: str, commands: list[str]) -> None:
@@ -881,27 +882,6 @@ def install_bdrun_in_box(cfg: dict, state: dict, client_bin: Path) -> None:
     if p.returncode != 0:
         die(f"box {cid} lacks socat; bdrun's in-box bridge needs it (install socat in the image/box)")
 
-    client_sha = _sha256_file(client_bin)
-    sha_path = "/usr/local/bin/.cbox-bdrun-socket.sha256"
-    check = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c",
-                 f"test -x /usr/local/bin/bdrun-socket && test \"$(cat {shlex.quote(sha_path)} 2>/dev/null)\" = {shlex.quote(client_sha)}"],
-                capture_output=True)
-    if check.returncode != 0:
-        cp = run([CONTAINER, "exec", "-u", "root", "-i", cid, "sh", "-c",
-                  "mkdir -p /usr/local/bin && cat > /tmp/.cbox-bdrun-socket && chmod 755 /tmp/.cbox-bdrun-socket && mv /tmp/.cbox-bdrun-socket /usr/local/bin/bdrun-socket"],
-                 input=client_bin.read_bytes(), capture_output=True)
-        if cp.returncode != 0:
-            if cp.stderr:
-                sys.stderr.buffer.write(cp.stderr)
-            die(f"failed to install bdrun client into {cid}")
-        hp = run([CONTAINER, "exec", "-u", "root", "-i", cid, "sh", "-c",
-                  f"cat > {shlex.quote(sha_path)}"],
-                 input=(client_sha + "\n").encode(), capture_output=True)
-        if hp.returncode != 0:
-            if hp.stderr:
-                sys.stderr.buffer.write(hp.stderr)
-            die(f"failed to write bdrun client hash in {cid}")
-
     # The bdrun client forwards PATH/HOME/USER/TERM from the box, and the
     # daemon lets request values override its own host environment.  That
     # would point host tools at the box's /home/<user> (which does not exist
@@ -954,8 +934,91 @@ def install_bdrun_in_box(cfg: dict, state: dict, client_bin: Path) -> None:
             sys.stderr.buffer.write(p.stderr)
         die(f"failed to write bdrun client config in {cid}")
 
-    # The daemon's allow rules are the source of truth for client wrappers.
-    commands = query_bdrun_commands(cid, user, home)
+    # Probe with the candidate client before replacing an existing one: an old
+    # daemon may predate sequence-number validation, and swapping in a newer
+    # client would break the working old client until the host is updated.
+    client_sha = _sha256_file(client_bin)
+    sha_path = "/usr/local/bin/.cbox-bdrun-socket.sha256"
+    installed = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c",
+                     f"test -x /usr/local/bin/bdrun-socket && test \"$(cat {shlex.quote(sha_path)} 2>/dev/null)\" = {shlex.quote(client_sha)}"],
+                    capture_output=True).returncode == 0
+    commands: list[str] | None = None
+    query_err = ""
+    if installed:
+        commands, query_err = run_bdrun_commands_query(cid, user, home, "/usr/local/bin/bdrun-socket")
+    else:
+        tmp_client = "/tmp/.cbox-bdrun-socket.new"
+        cp = run([CONTAINER, "exec", "-u", "root", "-i", cid, "sh", "-c",
+                  f"cat > {tmp_client} && chmod 755 {tmp_client}"],
+                 input=client_bin.read_bytes(), capture_output=True)
+        if cp.returncode != 0:
+            if cp.stderr:
+                sys.stderr.buffer.write(cp.stderr)
+            die(f"failed to stage bdrun client in {cid}")
+        has_existing = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c",
+                            "test -x /usr/local/bin/bdrun-socket"], capture_output=True).returncode == 0
+        commands, query_err = run_bdrun_commands_query(cid, user, home, tmp_client)
+        if commands is not None:
+            install = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c",
+                           f"mv -f {tmp_client} /usr/local/bin/bdrun-socket"], capture_output=True)
+            if install.returncode != 0:
+                if install.stderr:
+                    sys.stderr.buffer.write(install.stderr)
+                die(f"failed to install bdrun client into {cid}")
+            hp = run([CONTAINER, "exec", "-u", "root", "-i", cid, "sh", "-c",
+                      f"cat > {shlex.quote(sha_path)}"],
+                     input=(client_sha + "\n").encode(), capture_output=True)
+            if hp.returncode != 0:
+                if hp.stderr:
+                    sys.stderr.buffer.write(hp.stderr)
+                die(f"failed to write bdrun client hash in {cid}")
+        else:
+            low = query_err.lower()
+            old_protocol = "unexpected message sequence" in low
+            daemon_lacks_query = (
+                "unsupported message type" in low
+                or "unexpected response type" in low
+                or "unknown message type" in low
+            )
+            if has_existing and old_protocol:
+                print(f"cbox: warning: bdrun daemon in {cid} is older than cbox's client ({query_err}); "
+                      "update the host bdrun-socket binary; keeping existing client and reconciling from config",
+                      file=sys.stderr)
+                commands = literal_bdrun_commands(list(cfg["bdrun"]["allow"]))
+            elif daemon_lacks_query:
+                install = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c",
+                               f"mv -f {tmp_client} /usr/local/bin/bdrun-socket"], capture_output=True)
+                if install.returncode != 0:
+                    if install.stderr:
+                        sys.stderr.buffer.write(install.stderr)
+                    die(f"failed to install bdrun client into {cid}")
+                hp = run([CONTAINER, "exec", "-u", "root", "-i", cid, "sh", "-c",
+                          f"cat > {shlex.quote(sha_path)}"],
+                         input=(client_sha + "\n").encode(), capture_output=True)
+                if hp.returncode != 0:
+                    if hp.stderr:
+                        sys.stderr.buffer.write(hp.stderr)
+                    die(f"failed to write bdrun client hash in {cid}")
+                print(f"cbox: warning: bdrun daemon in {cid} does not support command-list queries ({query_err}); "
+                      "update the host bdrun-socket binary; reconciling from config",
+                      file=sys.stderr)
+                commands = literal_bdrun_commands(list(cfg["bdrun"]["allow"]))
+            elif has_existing:
+                print(f"cbox: warning: could not query bdrun commands in {cid} ({query_err}); "
+                      "keeping existing client and reconciling from config", file=sys.stderr)
+                commands = literal_bdrun_commands(list(cfg["bdrun"]["allow"]))
+            else:
+                print(f"cbox: failed to query bdrun commands in {cid}: {query_err}; "
+                      "update the host bdrun-socket binary", file=sys.stderr)
+                run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", f"rm -f {tmp_client}"], capture_output=True)
+                raise SystemExit(1)
+        run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", f"rm -f {tmp_client}"], capture_output=True)
+    if commands is None:
+        print(f"cbox: warning: could not query bdrun commands in {cid} ({query_err}); "
+              "update the host bdrun-socket binary; reconciling from config", file=sys.stderr)
+        commands = literal_bdrun_commands(list(cfg["bdrun"]["allow"]))
+
+    # The daemon's allow rules are the source of truth for client wrappers when available.
     reconcile_bdrun_wrappers(cid, user, home, client_cfg_path, commands)
 
 
@@ -1230,7 +1293,37 @@ def wait_for_container_state(cid: str, wanted: str, timeout: float = 15.0) -> bo
     return container_states().get(cid) == wanted
 
 
-def recreate_container(cfg: dict) -> None:
+def active_processes(cfg: dict) -> list[str] | None:
+    """List non-zombie processes inside a running box (excluding PID 1 and keepalive sleeps)."""
+    cid = cid_for(cfg["name"])
+    script = r'''
+for d in /proc/[0-9]*; do
+  pid=${d#/proc/}
+  [ "$pid" = "1" ] && continue
+  [ "$pid" = "$$" ] && continue
+  state=""
+  ppid=""
+  while read -r key value rest; do
+    case "$key" in
+      State:) state=$value;;
+      PPid:) ppid=$value;;
+    esac
+    [ -n "$state" ] && [ -n "$ppid" ] && break
+  done < "$d/status" 2>/dev/null || continue
+  [ "$state" = "Z" ] && continue
+  comm=""
+  read -r comm < "$d/comm" 2>/dev/null || true
+  if [ "$ppid" = "1" ] && [ "$comm" = "sleep" ]; then continue; fi
+  printf '%s %s\n' "$pid" "$comm"
+done
+'''
+    p = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", script], capture_output=True, text=True)
+    if p.returncode != 0:
+        return None
+    return [line.strip() for line in p.stdout.splitlines() if line.strip()]
+
+
+def recreate_container(cfg: dict, force: bool = False) -> None:
     """Recreate the box container with cfg's mounts, preserving its rootfs via commit."""
     cid = cid_for(cfg["name"])
     ensure_service()
@@ -1239,6 +1332,15 @@ def recreate_container(cfg: dict) -> None:
     if st is None:
         die(f"container {cid} is missing; remove and recreate the box with `cbox create`")
     was_running = st == "running"
+    if was_running and not force:
+        procs = active_processes(cfg)
+        if procs is None:
+            die(f"failed to inspect processes in {cid}; stop the box first or use --force")
+        if procs:
+            shown = ", ".join(procs[:6])
+            if len(procs) > 6:
+                shown += f", ... ({len(procs)} processes)"
+            die(f"box {cfg['name']} has active processes ({shown}); stop them first or use --force")
     started = container_has_started(cid)
     slug = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in cfg["name"].lower()) or "box"
     snap = f"cbox-snap-{slug}:latest"
@@ -1548,7 +1650,11 @@ def cmd_stop(ns: argparse.Namespace) -> int:
 def cmd_enter(ns: argparse.Namespace) -> int:
     cfg = load_box(ns.name)
     args = ns.cmd
-    if args and args[0] == "--":
+    # Accept `--bash` / `--sh` (usually typed instead of `-- bash`) as a
+    # request for an explicit login shell, keeping any trailing command args.
+    if args and args[0] in ("--bash", "--sh"):
+        args = [args[0][2:], "-l"] + args[1:]
+    elif args and args[0] == "--":
         args = args[1:]
     if ns.share_cwd:
         cfg = ensure_cwd_shared(cfg, allow_home=ns.allow_home)
@@ -1866,7 +1972,7 @@ def cmd_recreate(ns: argparse.Namespace) -> int:
         changed = True
     if changed:
         save_box(cfg)
-    recreate_container(cfg)
+    recreate_container(cfg, force=getattr(ns, "force", False))
     ensure_running(cfg)
     print(f"recreated box {ns.name} (rootfs preserved; init/entrypoint refreshed)")
     return 0
@@ -1993,6 +2099,7 @@ def main() -> int:
     p.add_argument("name")
     p.add_argument("--entrypoint", metavar="CMD", help="set the box entrypoint before recreating")
     p.add_argument("--default-entrypoint", action="store_true", help="drop any custom entrypoint and use cbox's reaping default")
+    p.add_argument("--force", action="store_true", help="recreate even if the box has running processes")
     p.set_defaults(func=cmd_recreate)
 
     p = sub.add_parser("clone", help="duplicate a box (config + rootfs) into a new box")

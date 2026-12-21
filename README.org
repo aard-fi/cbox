@@ -38,10 +38,12 @@ Default target path for a mount is the same absolute path as on the host, so pat
 =cbox recreate BOX= stops the container, commits its rootfs to
 =cbox-snap-<name>:latest=, recreates it with the box's current config, and
 starts it again; files and installed packages survive, running processes do
-not.  Use it to pick up the current default reaping PID 1 on an older box, or
-to apply an explicit =--entrypoint CMD=.  =--default-entrypoint= drops a custom
-entrypoint and falls back to cbox's reaping default.  Boxes with no explicit
-entrypoint just need =cbox recreate BOX=.
+not.  If the box has active processes (other than PID 1 and the keepalive
+sleeper), =cbox recreate= refuses unless you pass =--force=.  Use it to pick
+up the current default reaping PID 1 on an older box, or to apply an explicit
+=--entrypoint CMD=.  =--default-entrypoint= drops a custom entrypoint and falls
+back to cbox's reaping default.  Boxes with no explicit entrypoint just need
+=cbox recreate BOX= (when idle).
 
 ** Custom entrypoint
 
@@ -144,7 +146,7 @@ cbox run dev -- gh pr list
 
 =--bdrun= proxies =git= and =gh= by default; =--bdrun-allow CMD= replaces that list, and =--bdrun-workdir DIR= picks the host directory the commands run in (default: your cwd when creating the box).  For example, =--bdrun-allow gpg= lets a box use the host keyring without mounting =~/.gnupg=.  The box gets a client binary plus small wrapper scripts; the wrappers clear the box's =HOME=/=PATH=/=USER=/=TERM= so host commands run with the host's environment, while the daemon keeps the keys on the host.  Host and box talk over the container bridge using =socat= — Unix sockets don't survive the virtiofs bind mount.  The allowlist is bdrun's; the box can pass any arguments to an allowed command, so think before adding one.
 
-Wrappers and the symlinks in =~/bin= / =~/.local/bin= are reconciled on every =cbox start= (and =create=/=recreate=) against the running daemon's live allowlist, queried with =bdrun-socket commands --json=.  Dropping a command from =--bdrun-allow= removes both its =/usr/local/bin= wrapper and its user symlinks; unrelated files are left alone.  Wrappers written by cbox carry a =# cbox-managed bdrun wrapper= marker (legacy wrappers are recognised by their content), and only literal command rules become wrappers — regex rules are skipped.  Rebuild the host and box =bdrun-socket= binaries when upgrading bdrun, otherwise the old daemon will not understand the command-list query.
+Wrappers and the symlinks in =~/bin= / =~/.local/bin= are reconciled on every =cbox start= (and =create=/=recreate=/=enter=) against the running daemon's live allowlist, queried with =bdrun-socket commands --json=.  Dropping a command from =--bdrun-allow= removes both its =/usr/local/bin= wrapper and its user symlinks; unrelated files are left alone.  Wrappers written by cbox carry a =# cbox-managed bdrun wrapper= marker (legacy wrappers are recognised by their content), and only literal command rules become wrappers — regex rules are skipped.  Rebuild/install the host and box =bdrun-socket= binaries when upgrading bdrun.  If the daemon is older than cbox's client (or does not yet support command-list queries), cbox warns, preserves a working old client if one is present, and reconciles wrappers from the configured allowlist instead of breaking the box; update the host =bdrun-socket= and rerun =cbox start BOX= to switch to live discovery.
 
 ** Host services through the gateway (relays)
 
