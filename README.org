@@ -86,6 +86,26 @@ cbox run ge -- sh -c 'echo $GIT_CONFIG_GLOBAL $GH_CONFIG_DIR $COPILOT_HOME'
 
 =--bdrun= proxies =git= and =gh= to the host, where they use your host credentials rather than the mounted project volume — pick whichever auth path you actually want.
 
+** Snapshots and clones
+
+A box's writable rootfs can be committed to a local image and reused to make variants without reinstalling packages or pulling base images again:
+
+#+begin_src sh
+# install everything you want in a base box first
+cbox create pi-base --dns 1.1.1.1
+cbox enter --root pi-base
+# ... zypper install ...
+
+# snapshot its rootfs to a local image (default: cbox-image-pi-base:latest)
+cbox snapshot pi-base pi-base-v1
+
+# duplicate config + rootfs into variants (share the snapshot image, not the downloads)
+cbox clone pi-base pi-travel --image pi-base-v1
+cbox clone pi-base pi-work --image pi-base-v1
+#+end_src
+
+=cbox snapshot BOX [IMAGE[:TAG]]= stops a running box briefly, runs =container commit=, and restarts it; stopped boxes stay stopped.  =cbox clone SRC DST= copies =SRC='s config (mounts, env, groups, links, bdrun, dns, …) and rootfs; with =--image= it clones from an existing snapshot, otherwise it makes a fresh =cbox-image-<src>:latest= snapshot first.  The clone's =image= is set to the snapshot it came from, so =cbox reset DST= resets it to that state rather than the upstream base image.  =cbox rm SRC= does not delete user snapshot images, but =cbox reset SRC= still resets =SRC= to its original base image, so snapshot before resetting if you need the state.
+
 ** Host commands without host keys (bdrun)
 
 Build the bridge once:

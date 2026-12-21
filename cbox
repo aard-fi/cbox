@@ -91,6 +91,19 @@ def save_box(cfg: dict) -> None:
     box_path(cfg["name"]).write_text(json.dumps(cfg, indent=2) + "\n")
 
 
+def box_slug(name: str) -> str:
+    return "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in name.lower()) or "box"
+
+
+def normalize_image_ref(ref: str) -> str:
+    ref = ref.strip()
+    if not ref:
+        die("empty image reference")
+    if ":" not in ref.rsplit("/", 1)[-1]:
+        ref += ":latest"
+    return ref
+
+
 def group_path(name: str) -> Path:
     return CFG_ROOT / "groups" / f"{name}.json"
 
@@ -944,6 +957,37 @@ def exec_box(cfg: dict, args: list[str], as_root: bool = False) -> int:
     return run(cmd).returncode
 
 
+def snapshot_box(cfg: dict, ref: str | None = None) -> str:
+    """Commit a box's rootfs to a local image; stop/restart a running box around it."""
+    cid = cid_for(cfg["name"])
+    ensure_service()
+    st = container_states().get(cid)
+    if st is None:
+        die(f"container {cid} is missing; remove and recreate the box with `cbox create`")
+    ref = normalize_image_ref(ref) if ref else f"cbox-image-{box_slug(cfg['name'])}:latest"
+    was_running = st == "running"
+    if was_running:
+        p = run([CONTAINER, "stop", cid], capture_output=True, text=True)
+        if p.returncode != 0:
+            if p.stderr:
+                sys.stderr.write(p.stderr)
+            die(f"failed to stop {cid} for snapshot")
+    p = run([CONTAINER, "commit", cid, ref], capture_output=True, text=True)
+    if p.returncode != 0:
+        if was_running:
+            run([CONTAINER, "start", cid], capture_output=True)
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        die(f"failed to snapshot {cid} to {ref}")
+    if was_running:
+        p = run([CONTAINER, "start", cid], capture_output=True, text=True)
+        if p.returncode != 0:
+            if p.stderr:
+                sys.stderr.write(p.stderr)
+            die(f"snapshotted {cid} to {ref}, but failed to restart the box")
+    return ref
+
+
 # ---------- commands ----------
 
 def cmd_create(ns: argparse.Namespace) -> int:
@@ -1373,8 +1417,7 @@ def cmd_rm(ns: argparse.Namespace) -> int:
     # a missing container is fine
     if p.returncode != 0 and "not found" not in (p.stderr or "").lower() and "no such" not in (p.stderr or "").lower():
         sys.stderr.write(p.stderr or "")
-    slug = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in cfg["name"].lower()) or "box"
-    run([CONTAINER, "image", "rm", f"cbox-snap-{slug}:latest"], capture_output=True)
+    run([CONTAINER, "image", "rm", f"cbox-snap-{box_slug(cfg['name'])}:latest"], capture_output=True)
     shutil.rmtree(bdrun_state_dir(cfg["name"]), ignore_errors=True)
     box_path(cfg["name"]).unlink(missing_ok=True)
     print(f"removed box {cfg['name']}")
@@ -1394,8 +1437,7 @@ def cmd_reset(ns: argparse.Namespace) -> int:
             sys.stderr.write(p.stderr)
         die(f"failed to remove {cid}")
     # remove the old snapshot image (only this box uses it) and recreate cleanly
-    slug = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in cfg["name"].lower()) or "box"
-    run([CONTAINER, "image", "rm", f"cbox-snap-{slug}:latest"], capture_output=True)
+    run([CONTAINER, "image", "rm", f"cbox-snap-{box_slug(cfg['name'])}:latest"], capture_output=True)
     cfg["user_ready"] = False
     save_box(cfg)
     p = run(create_container_cmd(cfg, image=cfg["image"], cid=cid), capture_output=True, text=True)
@@ -1405,6 +1447,72 @@ def cmd_reset(ns: argparse.Namespace) -> int:
         die(f"failed to recreate {cid} from base image {cfg['image']}")
     ensure_running(cfg)
     print(f"reset box {cfg['name']} (container recreated from {cfg['image']}; box rootfs state discarded)")
+    return 0
+
+
+def cmd_snapshot(ns: argparse.Namespace) -> int:
+    cfg = load_box(ns.name)
+    ref = snapshot_box(cfg, ns.tag)
+    print(f"snapshot: {ref}")
+    return 0
+
+
+def cmd_clone(ns: argparse.Namespace) -> int:
+    """Duplicate a box's config and rootfs into a new box."""
+    src_name = ns.src
+    dst = ns.dst
+    src_cfg = load_box(src_name)
+    if not valid_name(dst):
+        die(f"invalid box name: {dst!r}")
+    if box_path(dst).exists():
+        die(f"box already exists: {dst} (use `cbox rm {dst}` first)")
+    ensure_service()
+    cid = cid_for(dst)
+    if cid in container_states():
+        die(f"container {cid} already exists but has no box config; run: container rm -f {cid}")
+
+    if getattr(ns, "image", None):
+        image_ref = normalize_image_ref(ns.image)
+    else:
+        image_ref = snapshot_box(src_cfg, None)
+        print(f"snapshot: {image_ref}")
+
+    cfg = json.loads(json.dumps(src_cfg))
+    cfg["name"] = dst
+    cfg["image"] = image_ref
+    cfg["user_ready"] = False
+    cfg["created"] = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    validate_mounts(cfg.setdefault("mounts", []))
+    if cfg.get("bdrun"):
+        validate_bdrun_tools()
+
+    p = run(create_container_cmd(cfg, image=image_ref, cid=cid), capture_output=True, text=True)
+    if p.returncode != 0:
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        die(f"failed to create {cid} from image {image_ref}")
+    save_box(cfg)
+    print(f"cloned box {dst} ({cid}) from {src_name} using {image_ref}")
+    if cfg.get("mounts"):
+        print("mounts:")
+        for m in cfg["mounts"]:
+            print(f"  {m['mode']:2}  {m['from']} -> {m['to']}")
+    else:
+        print("mounts: none (only the box's own rootfs is writable)")
+    if cfg.get("network") == "none":
+        print("network: none (loopback only)")
+    elif cfg.get("dns"):
+        print("dns: " + ", ".join(cfg["dns"]))
+    if not getattr(ns, "no_start", False):
+        p = run([CONTAINER, "start", cid], capture_output=True, text=True)
+        if p.returncode != 0:
+            if p.stderr:
+                sys.stderr.write(p.stderr)
+            die(f"cloned box {dst}, but failed to start {cid}")
+        ensure_running(cfg)
+        print(f"started; enter with: cbox enter {dst}")
+    else:
+        print(f"not started; start with: cbox start {dst}")
     return 0
 
 
@@ -1458,6 +1566,17 @@ def main() -> int:
     p = sub.add_parser("info", help="show box config"); p.add_argument("name"); p.set_defaults(func=cmd_info)
     p = sub.add_parser("rm", help="stop, delete container, remove box config"); p.add_argument("name"); p.set_defaults(func=cmd_rm)
     p = sub.add_parser("reset", help="discard box rootfs and recreate container from base image (same config/mounts)"); p.add_argument("name"); p.set_defaults(func=cmd_reset)
+
+    p = sub.add_parser("snapshot", help="commit a box's rootfs to a local image (running box is restarted)")
+    p.add_argument("name")
+    p.add_argument("tag", nargs="?", metavar="IMAGE[:TAG]", help="image reference (default: cbox-image-<box>:latest)")
+    p.set_defaults(func=cmd_snapshot)
+
+    p = sub.add_parser("clone", help="duplicate a box (config + rootfs) into a new box")
+    p.add_argument("src"); p.add_argument("dst")
+    p.add_argument("--image", metavar="IMAGE[:TAG]", help="clone from an existing snapshot image instead of snapshotting src now")
+    p.add_argument("--no-start", action="store_true", help="create the container but do not start it")
+    p.set_defaults(func=cmd_clone)
 
     p = sub.add_parser("unshare", aliases=["umount", "unmount"], help="remove a shared directory from a box (recreates container, rootfs preserved)")
     p.add_argument("name")
