@@ -144,6 +144,8 @@ cbox run dev -- gh pr list
 
 =--bdrun= proxies =git= and =gh= by default; =--bdrun-allow CMD= replaces that list, and =--bdrun-workdir DIR= picks the host directory the commands run in (default: your cwd when creating the box).  For example, =--bdrun-allow gpg= lets a box use the host keyring without mounting =~/.gnupg=.  The box gets a client binary plus small wrapper scripts; the wrappers clear the box's =HOME=/=PATH=/=USER=/=TERM= so host commands run with the host's environment, while the daemon keeps the keys on the host.  Host and box talk over the container bridge using =socat= — Unix sockets don't survive the virtiofs bind mount.  The allowlist is bdrun's; the box can pass any arguments to an allowed command, so think before adding one.
 
+Wrappers and the symlinks in =~/bin= / =~/.local/bin= are reconciled on every =cbox start= (and =create=/=recreate=) against the running daemon's live allowlist, queried with =bdrun-socket commands --json=.  Dropping a command from =--bdrun-allow= removes both its =/usr/local/bin= wrapper and its user symlinks; unrelated files are left alone.  Wrappers written by cbox carry a =# cbox-managed bdrun wrapper= marker (legacy wrappers are recognised by their content), and only literal command rules become wrappers — regex rules are skipped.  Rebuild the host and box =bdrun-socket= binaries when upgrading bdrun, otherwise the old daemon will not understand the command-list query.
+
 ** Host services through the gateway (relays)
 
 =--relay PORT[:TARGET_PORT]= starts a =socat= relay on the box's host gateway and forwards it to host loopback (default: the same port):

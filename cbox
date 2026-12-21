@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
 import json
 import os
 import pwd
@@ -679,6 +680,7 @@ def ensure_bdrun_daemon(cfg: dict) -> dict:
     if not Path(workdir).is_dir():
         die(f"bdrun working directory does not exist on host: {workdir}")
     host_bin = find_bdrun_host_bin()
+    host_stat = host_bin.stat()
     socat = find_host_tool("socat") or ""
     if not socat:
         die("bdrun bridge needs socat on the host (install socat or put it on PATH)")
@@ -700,6 +702,9 @@ def ensure_bdrun_daemon(cfg: dict) -> dict:
             and existing.get("gateway")
             and existing.get("port")
             and existing.get("allow", DEFAULT_BDRUN_ALLOW) == list(cfg["bdrun"]["allow"])
+            and existing.get("host_bin") == str(host_bin)
+            and existing.get("host_bin_mtime_ns") == host_stat.st_mtime_ns
+            and existing.get("host_bin_size") == host_stat.st_size
         ):
             return existing
         stop_bdrun_daemon(cfg)
@@ -728,6 +733,9 @@ def ensure_bdrun_daemon(cfg: dict) -> dict:
         "gateway": gateway,
         "workdir": workdir,
         "allow": list(cfg["bdrun"]["allow"]),
+        "host_bin": str(host_bin),
+        "host_bin_mtime_ns": host_stat.st_mtime_ns,
+        "host_bin_size": host_stat.st_size,
         "socket": str(daemon_sock),
         "started": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
@@ -746,11 +754,126 @@ def ensure_bdrun_daemon(cfg: dict) -> dict:
     die("bdrun daemon failed to start" + (f"; log:\n{tail}" if tail else ""))
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def query_bdrun_commands(cid: str, user: str, home: str) -> list[str]:
+    """Ask the running bdrun daemon which literal commands it allows."""
+    client_cfg = f"{home}/.bdrun/client.yaml"
+    p = run([CONTAINER, "exec", "-u", user, "-e", f"HOME={home}", cid,
+             "/usr/local/bin/bdrun-socket", "commands", "--config", client_cfg, "--json"],
+            capture_output=True, text=True)
+    if p.returncode != 0:
+        msg = (p.stderr or p.stdout or "").strip()
+        die(f"failed to query bdrun commands in {cid}" + (f": {msg}" if msg else ""))
+    try:
+        data = json.loads(p.stdout)
+    except json.JSONDecodeError as exc:
+        die(f"invalid JSON from bdrun commands in {cid}: {exc}")
+    raw = data.get("commands") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        die(f"unexpected bdrun commands response in {cid}")
+    commands: list[str] = []
+    for entry in raw:
+        if not isinstance(entry, dict) or entry.get("regex"):
+            continue
+        name = entry.get("command")
+        if not isinstance(name, str) or not BDRUN_CMD_RE.match(name) or name in (".", ".."):
+            print(f"cbox: warning: skipping unsafe bdrun command name {name!r}", file=sys.stderr)
+            continue
+        if name not in commands:
+            commands.append(name)
+    return commands
+
+
+def reconcile_bdrun_wrappers(cid: str, user: str, home: str, client_cfg_path: str, commands: list[str]) -> None:
+    """Reconcile managed wrappers and user symlinks with the daemon's command list."""
+    script = (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        f"DESIRED={shlex.quote(' '.join(commands))}\n"
+        "is_desired() {\n"
+        "  for d in $DESIRED; do\n"
+        "    [ \"$d\" = \"$1\" ] && return 0\n"
+        "  done\n"
+        "  return 1\n"
+        "}\n"
+        "for f in /usr/local/bin/*; do\n"
+        "  [ -f \"$f\" ] || continue\n"
+        "  [ -L \"$f\" ] && continue\n"
+        "  name=${f##*/}\n"
+        "  managed=0\n"
+        "  if grep -q '^# cbox-managed bdrun wrapper$' \"$f\" 2>/dev/null; then\n"
+        "    managed=1\n"
+        "  elif [ \"$(head -n 1 \"$f\" 2>/dev/null || true)\" = '#!/bin/sh' ] && grep -q '^unset HOME PATH USER TERM$' \"$f\" 2>/dev/null && grep -q '^export BDRUN_CONFIG=' \"$f\" 2>/dev/null && grep -q '^exec /usr/local/bin/bdrun-socket ' \"$f\" 2>/dev/null; then\n"
+        "    managed=1\n"
+        "  fi\n"
+        "  [ \"$managed\" = 1 ] || continue\n"
+        "  if ! is_desired \"$name\"; then\n"
+        "    rm -f \"$f\"\n"
+        "    printf 'removed=%s\\n' \"$name\"\n"
+        "  fi\n"
+        "done\n"
+        "for cmd in $DESIRED; do\n"
+        "  tmp=\"/usr/local/bin/.cbox-$cmd.tmp\"\n"
+        "  dst=\"/usr/local/bin/$cmd\"\n"
+        "  {\n"
+        "    printf '%s\\n' '#!/bin/sh'\n"
+        "    printf '%s\\n' '# cbox-managed bdrun wrapper'\n"
+        "    printf '%s\\n' 'unset HOME PATH USER TERM'\n"
+        f"    printf 'export BDRUN_CONFIG=%s\\n' {shlex.quote(client_cfg_path)}\n"
+        "    printf 'exec /usr/local/bin/bdrun-socket %s \"$@\"\\n' \"$cmd\"\n"
+        "  } > \"$tmp\"\n"
+        "  chmod 755 \"$tmp\"\n"
+        "  mv -f \"$tmp\" \"$dst\"\n"
+        "done\n"
+    )
+    p = run([CONTAINER, "exec", "-u", "root", "-i", cid, "sh", "-c",
+             "cat > /tmp/.cbox-reconcile-bdrun && sh /tmp/.cbox-reconcile-bdrun; rc=$?; rm -f /tmp/.cbox-reconcile-bdrun; exit $rc"],
+            input=script.encode(), capture_output=True)
+    if p.returncode != 0:
+        if p.stderr:
+            sys.stderr.buffer.write(p.stderr)
+        die(f"failed to reconcile bdrun wrappers in {cid}")
+    removed: list[str] = []
+    for line in (p.stdout or b"").decode(errors="replace").splitlines():
+        if line.startswith("removed="):
+            removed.append(line[len("removed="):])
+
+    # The stock openSUSE PATH puts /usr/local/bin after /usr/bin, and pathfind
+    # appends ~/.local/bin after /usr/bin too.  $HOME/bin is prepended by both
+    # /etc/profile and pathfind, so put the symlinks there (and in ~/.local/bin
+    # for good measure) to shadow base-image binaries such as /usr/bin/gpg.
+    user_cmds: list[str] = ["set -e"]
+    for d in (f"{home}/bin", f"{home}/.local/bin"):
+        user_cmds.append(f"mkdir -p {shlex.quote(d)}")
+        for name in removed:
+            link = f"{d}/{name}"
+            target = f"/usr/local/bin/{name}"
+            user_cmds.append(
+                f"if [ -L {shlex.quote(link)} ] && [ \"$(readlink {shlex.quote(link)})\" = {shlex.quote(target)} ]; then rm -f {shlex.quote(link)}; fi"
+            )
+        for name in commands:
+            link = f"{d}/{name}"
+            target = f"/usr/local/bin/{name}"
+            user_cmds.append(f"ln -sfn {shlex.quote(target)} {shlex.quote(link)}")
+    p = run([CONTAINER, "exec", "-u", user, "-e", f"HOME={home}", cid, "sh", "-c", "\n".join(user_cmds)],
+            capture_output=True, text=True)
+    if p.returncode != 0:
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        die(f"failed to reconcile bdrun command symlinks in {cid} (user bin dirs)")
+
+
 def install_bdrun_in_box(cfg: dict, state: dict, client_bin: Path) -> None:
     cid = cid_for(cfg["name"])
     user = cfg["user"]
     home = cfg["home"]
-    allow = cfg["bdrun"]["allow"]
     port = state["port"]
     gateway = state["gateway"]
 
@@ -758,9 +881,10 @@ def install_bdrun_in_box(cfg: dict, state: dict, client_bin: Path) -> None:
     if p.returncode != 0:
         die(f"box {cid} lacks socat; bdrun's in-box bridge needs it (install socat in the image/box)")
 
-    size = client_bin.stat().st_size
+    client_sha = _sha256_file(client_bin)
+    sha_path = "/usr/local/bin/.cbox-bdrun-socket.sha256"
     check = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c",
-                 f"test -x /usr/local/bin/bdrun-socket && [ \"$(stat -c %s /usr/local/bin/bdrun-socket 2>/dev/null || echo 0)\" = {size} ]"],
+                 f"test -x /usr/local/bin/bdrun-socket && test \"$(cat {shlex.quote(sha_path)} 2>/dev/null)\" = {shlex.quote(client_sha)}"],
                 capture_output=True)
     if check.returncode != 0:
         cp = run([CONTAINER, "exec", "-u", "root", "-i", cid, "sh", "-c",
@@ -770,6 +894,13 @@ def install_bdrun_in_box(cfg: dict, state: dict, client_bin: Path) -> None:
             if cp.stderr:
                 sys.stderr.buffer.write(cp.stderr)
             die(f"failed to install bdrun client into {cid}")
+        hp = run([CONTAINER, "exec", "-u", "root", "-i", cid, "sh", "-c",
+                  f"cat > {shlex.quote(sha_path)}"],
+                 input=(client_sha + "\n").encode(), capture_output=True)
+        if hp.returncode != 0:
+            if hp.stderr:
+                sys.stderr.buffer.write(hp.stderr)
+            die(f"failed to write bdrun client hash in {cid}")
 
     # The bdrun client forwards PATH/HOME/USER/TERM from the box, and the
     # daemon lets request values override its own host environment.  That
@@ -779,44 +910,6 @@ def install_bdrun_in_box(cfg: dict, state: dict, client_bin: Path) -> None:
     # client (BDRUN_CONFIG keeps the client config reachable without HOME),
     # so the daemon executes the command with its own host environment.
     client_cfg_path = f"{home}/.bdrun/client.yaml"
-    for cmd in allow:
-        wrapper = (
-            "#!/bin/sh\n"
-            "unset HOME PATH USER TERM\n"
-            f"export BDRUN_CONFIG={shlex.quote(client_cfg_path)}\n"
-            f"exec /usr/local/bin/bdrun-socket {shlex.quote(cmd)} \"$@\"\n"
-        )
-        tmp = f"/usr/local/bin/.cbox-{cmd}.tmp"
-        dst = f"/usr/local/bin/{cmd}"
-        script = (
-            f"mkdir -p /usr/local/bin && cat > {shlex.quote(tmp)} && "
-            f"chmod 755 {shlex.quote(tmp)} && mv -f {shlex.quote(tmp)} {shlex.quote(dst)}"
-        )
-        p = run([CONTAINER, "exec", "-u", "root", "-i", cid, "sh", "-c", script],
-                input=wrapper.encode(), capture_output=True)
-        if p.returncode != 0:
-            if p.stderr:
-                sys.stderr.buffer.write(p.stderr)
-            die(f"failed to install bdrun wrapper for {cmd} in {cid}")
-    if allow:
-        # The stock openSUSE PATH puts /usr/local/bin after /usr/bin, and
-        # pathfind appends ~/.local/bin after /usr/bin too.  $HOME/bin is
-        # prepended by both /etc/profile and pathfind, so put the symlinks
-        # there (and in ~/.local/bin for good measure) to shadow base-image
-        # binaries such as /usr/bin/gpg.
-        user_links: list[str] = []
-        for d in (f"{home}/bin", f"{home}/.local/bin"):
-            user_links.append(f"mkdir -p {shlex.quote(d)}")
-            user_links.extend(
-                f"ln -sfn /usr/local/bin/{shlex.quote(cmd)} {shlex.quote(d + '/' + cmd)}" for cmd in allow
-            )
-        p = run([CONTAINER, "exec", "-u", user, "-e", f"HOME={home}", cid, "sh", "-c", " && ".join(user_links)],
-                capture_output=True, text=True)
-        if p.returncode != 0:
-            if p.stderr:
-                sys.stderr.write(p.stderr)
-            die(f"failed to install bdrun command symlinks in {cid} (user bin dirs)")
-
     inside_sock = f"/tmp/cbox-bdrun-{port}.sock"
     client_cfg = "\n".join([
         "transport:",
@@ -860,6 +953,10 @@ def install_bdrun_in_box(cfg: dict, state: dict, client_bin: Path) -> None:
         if p.stderr:
             sys.stderr.buffer.write(p.stderr)
         die(f"failed to write bdrun client config in {cid}")
+
+    # The daemon's allow rules are the source of truth for client wrappers.
+    commands = query_bdrun_commands(cid, user, home)
+    reconcile_bdrun_wrappers(cid, user, home, client_cfg_path, commands)
 
 
 def ensure_bdrun(cfg: dict) -> None:
