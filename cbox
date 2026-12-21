@@ -1087,6 +1087,16 @@ def create_container_cmd(cfg: dict, image: str | None = None, cid: str | None = 
     return cmd
 
 
+def wait_for_container_state(cid: str, wanted: str, timeout: float = 15.0) -> bool:
+    """Wait until the container reports wanted state (or timeout)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if container_states().get(cid) == wanted:
+            return True
+        time.sleep(0.25)
+    return container_states().get(cid) == wanted
+
+
 def recreate_container(cfg: dict) -> None:
     """Recreate the box container with cfg's mounts, preserving its rootfs via commit."""
     cid = cid_for(cfg["name"])
@@ -1107,6 +1117,8 @@ def recreate_container(cfg: dict) -> None:
                 if p.stderr:
                     sys.stderr.write(p.stderr)
                 die(f"failed to stop {cid} to update mounts")
+            if not wait_for_container_state(cid, "stopped"):
+                die(f"{cid} did not reach stopped state after stop; refusing to delete/commit mid-flight")
         p = run([CONTAINER, "commit", cid, snap], capture_output=True, text=True)
         if p.returncode != 0:
             if was_running:
@@ -1115,7 +1127,10 @@ def recreate_container(cfg: dict) -> None:
                 sys.stderr.write(p.stderr)
             die(f"failed to snapshot box filesystem before updating mounts (if the box's snapshot image is missing, `cbox reset {cfg['name']}` recreates it from the base image, losing in-box state)")
         image_for_new = snap
-    p = run([CONTAINER, "rm", cid], capture_output=True, text=True)
+    # --force is a safety net after the explicit stop above: some init processes
+    # ignore SIGTERM, and the old sleep-as-PID-1 boxes needed the runtime to
+    # escalate.  The snapshot has already been committed, so deleting is safe.
+    p = run([CONTAINER, "rm", "--force", cid], capture_output=True, text=True)
     if p.returncode != 0:
         if p.stderr:
             sys.stderr.write(p.stderr)
