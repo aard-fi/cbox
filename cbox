@@ -783,6 +783,8 @@ def env_flags(cfg: dict) -> list[str]:
     flags: list[str] = []
     for k, v in (cfg.get("env") or {}).items():
         flags += ["-e", f"{k}={v}"]
+    # Marker so shell rc files can tell they are inside a cbox box.
+    flags += ["-e", f"CBOX_BOX={cfg['name']}"]
     return flags
 
 
