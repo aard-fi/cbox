@@ -947,9 +947,12 @@ def install_bdrun_in_box(cfg: dict, state: dict, client_bin: Path) -> None:
     if installed:
         commands, query_err = run_bdrun_commands_query(cid, user, home, "/usr/local/bin/bdrun-socket")
     else:
-        tmp_client = "/tmp/.cbox-bdrun-socket.new"
+        # Keep the basename as bdrun-socket: bdrun is a multi-call binary and
+        # any other argv[0] is treated as a host command to proxy.
+        tmp_dir = "/tmp/.cbox-bdrun-client"
+        tmp_client = f"{tmp_dir}/bdrun-socket"
         cp = run([CONTAINER, "exec", "-u", "root", "-i", cid, "sh", "-c",
-                  f"cat > {tmp_client} && chmod 755 {tmp_client}"],
+                  f"mkdir -p {tmp_dir} && cat > {tmp_client} && chmod 755 {tmp_client}"],
                  input=client_bin.read_bytes(), capture_output=True)
         if cp.returncode != 0:
             if cp.stderr:
@@ -1010,9 +1013,9 @@ def install_bdrun_in_box(cfg: dict, state: dict, client_bin: Path) -> None:
             else:
                 print(f"cbox: failed to query bdrun commands in {cid}: {query_err}; "
                       "update the host bdrun-socket binary", file=sys.stderr)
-                run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", f"rm -f {tmp_client}"], capture_output=True)
+                run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", f"rm -rf {tmp_dir}"], capture_output=True)
                 raise SystemExit(1)
-        run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", f"rm -f {tmp_client}"], capture_output=True)
+        run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", f"rm -rf {tmp_dir}"], capture_output=True)
     if commands is None:
         print(f"cbox: warning: could not query bdrun commands in {cid} ({query_err}); "
               "update the host bdrun-socket binary; reconciling from config", file=sys.stderr)
