@@ -297,8 +297,8 @@ if ! grep -q "^$U:" /etc/passwd 2>/dev/null; then
     fi
   fi
 fi
-mkdir -p "$H"
-chown "$CB_UID:$CB_GID" "$H"
+mkdir -p "$H" "$H/bin" "$H/.local/bin"
+chown "$CB_UID:$CB_GID" "$H" "$H/bin" "$H/.local/bin"
 if command -v sudo >/dev/null 2>&1; then
   mkdir -p /etc/sudoers.d
   echo "$U ALL=(ALL) NOPASSWD: ALL" > "/etc/sudoers.d/90-$U"
@@ -335,6 +335,24 @@ def parse_link(spec: str) -> tuple[str, str]:
     if not target or not source:
         die(f"--link expects TARGET=SOURCE, got {spec!r}")
     return target, source
+
+
+def parse_relay(spec: str) -> dict:
+    parts = spec.split(":")
+    if len(parts) == 1:
+        port = target_port = parts[0]
+    elif len(parts) == 2:
+        port, target_port = parts
+    else:
+        die(f"--relay expects PORT or PORT:TARGET_PORT, got {spec!r}")
+    try:
+        port_i, target_id = int(port), int(target_port)
+    except ValueError:
+        die(f"invalid relay port in {spec!r}")
+    for p in (port_i, target_id):
+        if not (1 <= p <= 65535):
+            die(f"relay port out of range in {spec!r}")
+    return {"port": port_i, "target_port": target_id}
 
 
 def ensure_which_shim(cfg: dict) -> None:
@@ -484,14 +502,35 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def bdrun_gateway(cid: str) -> str:
+def box_gateway(cid: str) -> str:
+    """Find the container's host gateway from its default route.
+
+    Do not use /etc/resolv.conf: --dns replaces the nameserver with an
+    arbitrary resolver, while the bridge gateway stays on the default route.
+    """
+    p = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c",
+             "ip route show default 2>/dev/null | awk '/^default[[:space:]]/{print $3; exit}'"],
+            capture_output=True, text=True)
+    for line in (p.stdout or "").splitlines():
+        ip = line.strip()
+        if re.match(r"^\d+\.\d+\.\d+\.\d+$", ip):
+            return ip
+    # Fallback for images without iproute2: /proc/net/route stores the gateway as
+    # a little-endian hex IPv4 address.
+    p = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c",
+             "awk '$2 == \"00000000\" {print $3; exit}' /proc/net/route"],
+            capture_output=True, text=True)
+    for line in (p.stdout or "").splitlines():
+        h = line.strip()
+        if re.fullmatch(r"[0-9a-fA-F]{8}", h):
+            return ".".join(str(x) for x in reversed(bytes.fromhex(h)))
     p = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", "awk '/^nameserver/{print $2; exit}' /etc/resolv.conf"],
             capture_output=True, text=True)
     for line in (p.stdout or "").splitlines():
         ip = line.strip()
         if re.match(r"^\d+\.\d+\.\d+\.\d+$", ip):
             return ip
-    die(f"could not determine host gateway for {cid} (no nameserver in /etc/resolv.conf)")
+    die(f"could not determine host gateway for {cid} (no default route or nameserver)")
 
 
 def free_tcp_port(bind_ip: str) -> int:
@@ -619,11 +658,12 @@ def ensure_bdrun_daemon(cfg: dict) -> dict:
             and existing.get("workdir") == workdir
             and existing.get("gateway")
             and existing.get("port")
+            and existing.get("allow", DEFAULT_BDRUN_ALLOW) == list(cfg["bdrun"]["allow"])
         ):
             return existing
         stop_bdrun_daemon(cfg)
 
-    gateway = bdrun_gateway(cid)
+    gateway = box_gateway(cid)
     port = free_tcp_port(gateway)
     host_dir = state_dir / "host"
     host_dir.mkdir(parents=True, exist_ok=True)
@@ -646,6 +686,7 @@ def ensure_bdrun_daemon(cfg: dict) -> dict:
         "port": port,
         "gateway": gateway,
         "workdir": workdir,
+        "allow": list(cfg["bdrun"]["allow"]),
         "socket": str(daemon_sock),
         "started": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
@@ -689,13 +730,51 @@ def install_bdrun_in_box(cfg: dict, state: dict, client_bin: Path) -> None:
                 sys.stderr.buffer.write(cp.stderr)
             die(f"failed to install bdrun client into {cid}")
 
-    links = " && ".join(f"ln -sfn bdrun-socket /usr/local/bin/{shlex.quote(cmd)}" for cmd in allow)
-    if links:
-        p = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", links], capture_output=True, text=True)
+    # The bdrun client forwards PATH/HOME/USER/TERM from the box, and the
+    # daemon lets request values override its own host environment.  That
+    # would point host tools at the box's /home/<user> (which does not exist
+    # on the host) and at the box's PATH (which lacks host nix profiles).
+    # Wrap each proxied command to clear those variables before invoking the
+    # client (BDRUN_CONFIG keeps the client config reachable without HOME),
+    # so the daemon executes the command with its own host environment.
+    client_cfg_path = f"{home}/.bdrun/client.yaml"
+    for cmd in allow:
+        wrapper = (
+            "#!/bin/sh\n"
+            "unset HOME PATH USER TERM\n"
+            f"export BDRUN_CONFIG={shlex.quote(client_cfg_path)}\n"
+            f"exec /usr/local/bin/bdrun-socket {shlex.quote(cmd)} \"$@\"\n"
+        )
+        tmp = f"/usr/local/bin/.cbox-{cmd}.tmp"
+        dst = f"/usr/local/bin/{cmd}"
+        script = (
+            f"mkdir -p /usr/local/bin && cat > {shlex.quote(tmp)} && "
+            f"chmod 755 {shlex.quote(tmp)} && mv -f {shlex.quote(tmp)} {shlex.quote(dst)}"
+        )
+        p = run([CONTAINER, "exec", "-u", "root", "-i", cid, "sh", "-c", script],
+                input=wrapper.encode(), capture_output=True)
+        if p.returncode != 0:
+            if p.stderr:
+                sys.stderr.buffer.write(p.stderr)
+            die(f"failed to install bdrun wrapper for {cmd} in {cid}")
+    if allow:
+        # The stock openSUSE PATH puts /usr/local/bin after /usr/bin, and
+        # pathfind appends ~/.local/bin after /usr/bin too.  $HOME/bin is
+        # prepended by both /etc/profile and pathfind, so put the symlinks
+        # there (and in ~/.local/bin for good measure) to shadow base-image
+        # binaries such as /usr/bin/gpg.
+        user_links: list[str] = []
+        for d in (f"{home}/bin", f"{home}/.local/bin"):
+            user_links.append(f"mkdir -p {shlex.quote(d)}")
+            user_links.extend(
+                f"ln -sfn /usr/local/bin/{shlex.quote(cmd)} {shlex.quote(d + '/' + cmd)}" for cmd in allow
+            )
+        p = run([CONTAINER, "exec", "-u", user, "-e", f"HOME={home}", cid, "sh", "-c", " && ".join(user_links)],
+                capture_output=True, text=True)
         if p.returncode != 0:
             if p.stderr:
                 sys.stderr.write(p.stderr)
-            die(f"failed to install bdrun command symlinks in {cid}")
+            die(f"failed to install bdrun command symlinks in {cid} (user bin dirs)")
 
     inside_sock = f"/tmp/cbox-bdrun-{port}.sock"
     client_cfg = "\n".join([
@@ -734,7 +813,7 @@ def install_bdrun_in_box(cfg: dict, state: dict, client_bin: Path) -> None:
     else:
         die(f"bdrun relay socket {inside_sock} did not appear in {cid}")
     p = run([CONTAINER, "exec", "-u", user, "-e", f"HOME={home}", "-i", cid, "sh", "-c",
-             'mkdir -p "$HOME/.config/bdrun" && cat > "$HOME/.config/bdrun/client.yaml"'],
+             'mkdir -p "$HOME/.bdrun" && cat > "$HOME/.bdrun/client.yaml"'],
             input=client_cfg.encode(), capture_output=True)
     if p.returncode != 0:
         if p.stderr:
@@ -749,6 +828,137 @@ def ensure_bdrun(cfg: dict) -> None:
     cid = cid_for(cfg["name"])
     client_bin = find_bdrun_linux_client(cid)
     install_bdrun_in_box(cfg, state, client_bin)
+
+
+def relay_state_dir(name: str) -> Path:
+    return CFG_ROOT / "relays" / box_slug(name)
+
+
+def _pid_cmdline(pid: int) -> str:
+    try:
+        p = run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True)
+        return p.stdout.strip() if p.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _relay_pid_matches(pid: int, gateway: str, port: int) -> bool:
+    if not pid or not _pid_alive(pid):
+        return False
+    cmd = _pid_cmdline(pid)
+    return "socat" in cmd and f"TCP-LISTEN:{port},bind={gateway}" in cmd
+
+
+def _terminate_pid(pid: int) -> None:
+    if not pid or not _pid_alive(pid):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    for _ in range(20):
+        if not _pid_alive(pid):
+            return
+        time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def stop_relays(cfg: dict) -> None:
+    state_dir = relay_state_dir(cfg["name"])
+    if not state_dir.is_dir():
+        return
+    for sf in state_dir.glob("*.json"):
+        try:
+            st = json.loads(sf.read_text())
+            pid = int(st.get("pid") or 0)
+            gateway = str(st.get("gateway") or "")
+            port = int(st.get("port") or 0)
+        except Exception:
+            pid = gateway = port = 0
+        if _relay_pid_matches(pid, gateway, port):
+            _terminate_pid(pid)
+        sf.unlink(missing_ok=True)
+
+
+def ensure_relays(cfg: dict) -> None:
+    """Start socat relays on the box's host gateway (gateway PORT -> 127.0.0.1 TARGET_PORT)."""
+    relays = cfg.get("relays") or []
+    if not relays:
+        return
+    socat = shutil.which("socat")
+    if not socat:
+        die("host relays need socat on the host (brew install socat or use your nix profile)")
+    cid = cid_for(cfg["name"])
+    gateway = box_gateway(cid)
+    state_dir = relay_state_dir(cfg["name"])
+    state_dir.mkdir(parents=True, exist_ok=True)
+    active_files: set[str] = set()
+    for spec in relays:
+        port = int(spec["port"])
+        target_port = int(spec["target_port"])
+        target = f"127.0.0.1:{target_port}"
+        state_file = state_dir / f"{port}-to-{target_port}.json"
+        active_files.add(state_file.name)
+        existing = None
+        if state_file.exists():
+            try:
+                existing = json.loads(state_file.read_text())
+            except Exception:
+                existing = None
+        if existing:
+            pid = int(existing.get("pid") or 0)
+            old_gateway = str(existing.get("gateway") or "")
+            old_port = int(existing.get("port") or 0)
+            if (
+                _relay_pid_matches(pid, gateway, port)
+                and old_gateway == gateway
+                and old_port == port
+                and existing.get("target") == target
+            ):
+                continue
+            if _relay_pid_matches(pid, old_gateway, old_port):
+                _terminate_pid(pid)
+            state_file.unlink(missing_ok=True)
+        log_file = state_dir / f"relay-{port}-to-{target_port}.log"
+        with open(log_file, "wb") as lf:
+            proc = subprocess.Popen(
+                [socat, f"TCP-LISTEN:{port},bind={gateway},reuseaddr,fork", f"TCP:{target}"],
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        state = {
+            "pid": proc.pid,
+            "gateway": gateway,
+            "port": port,
+            "target": target,
+            "started": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        state_file.write_text(json.dumps(state, indent=2) + "\n")
+        time.sleep(0.15)
+        if not _pid_alive(proc.pid):
+            try:
+                tail = log_file.read_text(errors="replace")[-1000:]
+            except OSError:
+                tail = ""
+            state_file.unlink(missing_ok=True)
+            die(f"failed to start relay {gateway}:{port} -> {target}" + (f": {tail.strip()}" if tail.strip() else ""))
+    for sf in state_dir.glob("*.json"):
+        if sf.name not in active_files:
+            try:
+                st = json.loads(sf.read_text())
+                pid = int(st.get("pid") or 0)
+                gateway_old = str(st.get("gateway") or "")
+                port_old = int(st.get("port") or 0)
+                if _relay_pid_matches(pid, gateway_old, port_old):
+                    _terminate_pid(pid)
+            except Exception:
+                pass
+            sf.unlink(missing_ok=True)
 
 
 def ensure_running(cfg: dict) -> None:
@@ -766,6 +976,7 @@ def ensure_running(cfg: dict) -> None:
     setup_user(cfg)
     ensure_which_shim(cfg)
     ensure_links(cfg)
+    ensure_relays(cfg)
     ensure_bdrun(cfg)
 
 
@@ -1050,6 +1261,8 @@ def cmd_create(ns: argparse.Namespace) -> int:
         target, source = parse_link(spec)
         own_links[target] = source
 
+    relays = [parse_relay(spec) for spec in (getattr(ns, "relay", []) or [])]
+
     bdrun_allow = list(getattr(ns, "bdrun_allow", []) or [])
     bdrun_cfg = None
     if getattr(ns, "bdrun", False) or bdrun_allow:
@@ -1099,6 +1312,7 @@ def cmd_create(ns: argparse.Namespace) -> int:
         "groups": list(dict.fromkeys(group_names)),
         "links": links,
         "bdrun": bdrun_cfg,
+        "relays": relays,
         "project": project_cfg,
         "env_files": [str(p) for p in env_file_paths],
         "user": user,
@@ -1134,6 +1348,8 @@ def cmd_create(ns: argparse.Namespace) -> int:
         print("links:")
         for target, source in links.items():
             print(f"  {target} -> {source}")
+    if relays:
+        print("relays: " + ", ".join(f"{r['port']}->127.0.0.1:{r['target_port']}" for r in relays))
     if bdrun_cfg:
         print(f"bdrun: host commands {', '.join(bdrun_cfg['allow'])} (workdir {bdrun_cfg['workdir']})")
     if env_file_paths:
@@ -1149,7 +1365,7 @@ def cmd_create(ns: argparse.Namespace) -> int:
             if p.stderr:
                 sys.stderr.write(p.stderr)
             die(f"created box {name}, but failed to start {cid}")
-        if bdrun_cfg:
+        if bdrun_cfg or relays:
             ensure_running(cfg)
         print(f"started; enter with: cbox enter {name}")
     else:
@@ -1168,6 +1384,7 @@ def cmd_stop(ns: argparse.Namespace) -> int:
     cfg = load_box(ns.name)
     rc = run([CONTAINER, "stop", cid_for(cfg["name"])]).returncode
     stop_bdrun_daemon(cfg)
+    stop_relays(cfg)
     return rc
 
 
@@ -1241,6 +1458,19 @@ def cmd_info(ns: argparse.Namespace) -> int:
             except Exception:
                 pass
         print(f"bdrun: allow={','.join(bd['allow'])} workdir={bd['workdir']} daemon={daemon}")
+    for rel in cfg.get("relays") or []:
+        state_file = relay_state_dir(cfg["name"]) / f"{rel['port']}-to-{rel['target_port']}.json"
+        status = "stopped"
+        if state_file.exists():
+            try:
+                st = json.loads(state_file.read_text())
+                pid = int(st.get("pid") or 0)
+                gateway = str(st.get("gateway") or "")
+                if _relay_pid_matches(pid, gateway, int(rel["port"])):
+                    status = f"running (pid {pid}, {gateway}:{rel['port']} -> 127.0.0.1:{rel['target_port']})"
+            except Exception:
+                pass
+        print(f"relay: {rel['port']}->127.0.0.1:{rel['target_port']} {status}")
     project = cfg.get("project")
     if project:
         print(f"project: {project['from']} -> {project['to']}")
@@ -1415,12 +1645,14 @@ def cmd_rm(ns: argparse.Namespace) -> int:
     cid = cid_for(cfg["name"])
     run([CONTAINER, "stop", cid], capture_output=True)
     stop_bdrun_daemon(cfg)
+    stop_relays(cfg)
     p = run([CONTAINER, "rm", cid], capture_output=True, text=True)
     # a missing container is fine
     if p.returncode != 0 and "not found" not in (p.stderr or "").lower() and "no such" not in (p.stderr or "").lower():
         sys.stderr.write(p.stderr or "")
     run([CONTAINER, "image", "rm", f"cbox-snap-{box_slug(cfg['name'])}:latest"], capture_output=True)
     shutil.rmtree(bdrun_state_dir(cfg["name"]), ignore_errors=True)
+    shutil.rmtree(relay_state_dir(cfg["name"]), ignore_errors=True)
     box_path(cfg["name"]).unlink(missing_ok=True)
     print(f"removed box {cfg['name']}")
     return 0
@@ -1433,6 +1665,7 @@ def cmd_reset(ns: argparse.Namespace) -> int:
     ensure_service()
     run([CONTAINER, "stop", cid], capture_output=True)
     stop_bdrun_daemon(cfg)
+    stop_relays(cfg)
     p = run([CONTAINER, "rm", cid], capture_output=True, text=True)
     if p.returncode != 0 and "not found" not in (p.stderr or "").lower() and "no such" not in (p.stderr or "").lower():
         if p.stderr:
@@ -1538,6 +1771,7 @@ def main() -> int:
     p.add_argument("--dns", action="append", default=[], metavar="IP", help="DNS nameserver for the box (repeatable; default: container network DNS proxy)")
     p.add_argument("--shell", help="shell to run when entering (default: auto bash/sh)")
     p.add_argument("--share-cwd", action="store_true", help="bind-mount the current directory rw")
+    p.add_argument("--relay", action="append", default=[], metavar="PORT[:TARGET_PORT]", help="relay container gateway PORT to host 127.0.0.1:TARGET_PORT (repeatable)")
     p.add_argument("--bdrun", action="store_true", help="proxy allowed host commands into the box via bdrun (default: git,gh)")
     p.add_argument("--bdrun-allow", action="append", default=[], metavar="CMD", help="host command to allow through bdrun (repeatable; implies --bdrun and replaces defaults)")
     p.add_argument("--bdrun-workdir", metavar="DIR", help="host working directory for proxied commands (default: current directory)")

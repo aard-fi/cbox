@@ -53,7 +53,7 @@ Careful: changing mounts *recreates* the container.  Apple's =container= can't a
 # define once
 cbox group create ai \
   --ro ~/.config/mytool:/home/$USER/.config/mytool --allow-home \
-  --env OLLAMA_BASE_URL=http://host.container.internal:11434
+  --env OLLAMA_BASE_URL=http://192.168.64.1:11434
 
 # use at create time...
 cbox create pi-box --image opensuse/tumbleweed:latest --group ai
@@ -126,7 +126,18 @@ cbox run dev -- git push          # runs on the host, as you
 cbox run dev -- gh pr list
 #+end_src
 
-=--bdrun= proxies =git= and =gh= by default; =--bdrun-allow CMD= replaces that list, and =--bdrun-workdir DIR= picks the host directory the commands run in (default: your cwd when creating the box).  The box only gets a client binary and a symlink; the daemon keeps the keys on the host.  Host and box talk over the container bridge using =socat= — Unix sockets don't survive the virtiofs bind mount.  The allowlist is bdrun's; the box can pass any arguments to an allowed command, so think before adding one.
+=--bdrun= proxies =git= and =gh= by default; =--bdrun-allow CMD= replaces that list, and =--bdrun-workdir DIR= picks the host directory the commands run in (default: your cwd when creating the box).  For example, =--bdrun-allow gpg= lets a box use the host keyring without mounting =~/.gnupg=.  The box gets a client binary plus small wrapper scripts; the wrappers clear the box's =HOME=/=PATH=/=USER=/=TERM= so host commands run with the host's environment, while the daemon keeps the keys on the host.  Host and box talk over the container bridge using =socat= — Unix sockets don't survive the virtiofs bind mount.  The allowlist is bdrun's; the box can pass any arguments to an allowed command, so think before adding one.
+
+** Host services through the gateway (relays)
+
+=--relay PORT[:TARGET_PORT]= starts a =socat= relay on the box's host gateway and forwards it to host loopback (default: the same port):
+
+#+begin_src sh
+cbox create pi --relay 11434             # box reaches host 127.0.0.1:11434 at 192.168.64.1:11434
+cbox create web --relay 8080:3000        # gateway 8080 -> host 127.0.0.1:3000
+#+end_src
+
+Relays are stored in the box config and (re)started with =cbox start=; =cbox stop= stops them.  The host service stays bound to loopback, so it is not exposed on Wi-Fi/LAN; =cbox info BOX= shows relay state.
 
 ** What cbox refuses to mount by default
 
