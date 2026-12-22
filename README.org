@@ -30,12 +30,13 @@ cbox enter --root dev           # root for one invocation (package installs)
 cbox ls                         # mounts show up on indented lines
 cbox info dev
 cbox stop dev; cbox start dev
+cbox stop dev --force          # kill it now if graceful stop hangs
 cbox rm dev                     # container, config, snapshot image: gone
 #+end_src
 
 Default target path for a mount is the same absolute path as on the host, so paths inside the box match paths in your terminal.
 
-Default target path for a mount is the same absolute path as on the host, so paths inside the box match paths in your terminal.
+=cbox stop= waits up to 15 seconds for a graceful stop; =--force= skips straight to =container kill= with a 5 second timeout. If even that times out, the VM is wedged and its =com.apple.Virtualization.VirtualMachine= host process needs to be SIGKILLed manually.
 
 ** TRAMP access
 

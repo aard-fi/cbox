@@ -1658,12 +1658,46 @@ def cmd_start(ns: argparse.Namespace) -> int:
     return 0
 
 
+STOP_GRACE_TIMEOUT = 15.0
+STOP_FORCE_TIMEOUT = 5.0
+
+
+def stop_container(cid: str, force: bool = False) -> int:
+    """Stop a container with a bounded wait so a wedged VM cannot hang cbox."""
+    if force:
+        argv = [CONTAINER, "kill", cid]
+        timeout = STOP_FORCE_TIMEOUT
+        action = "kill"
+    else:
+        argv = [CONTAINER, "stop", cid]
+        timeout = STOP_GRACE_TIMEOUT
+        action = "stop"
+    try:
+        return run(argv, timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        if force:
+            print(
+                f"cbox: warning: container {action} timed out for {cid}; the VM may be wedged. "
+                "SIGKILL the container's com.apple.Virtualization.VirtualMachine process on the host, "
+                "then rerun cbox stop",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"cbox: warning: container stop timed out for {cid}; "
+                "retry with `cbox stop NAME --force` (or kill the VM on the host)",
+                file=sys.stderr,
+            )
+        return 1
+
+
 def cmd_stop(ns: argparse.Namespace) -> int:
     cfg = load_box(ns.name)
-    rc = run([CONTAINER, "stop", cid_for(cfg["name"])]).returncode
-    stop_bdrun_daemon(cfg)
-    stop_relays(cfg)
-    return rc
+    try:
+        return stop_container(cid_for(cfg["name"]), force=bool(getattr(ns, "force", False)))
+    finally:
+        stop_bdrun_daemon(cfg)
+        stop_relays(cfg)
 
 
 def cmd_enter(ns: argparse.Namespace) -> int:
@@ -2101,7 +2135,10 @@ def main() -> int:
     p.set_defaults(func=cmd_create)
 
     p = sub.add_parser("start"); p.add_argument("name"); p.set_defaults(func=cmd_start)
-    p = sub.add_parser("stop"); p.add_argument("name"); p.set_defaults(func=cmd_stop)
+    p = sub.add_parser("stop")
+    p.add_argument("name")
+    p.add_argument("--force", action="store_true", help="kill the container immediately instead of graceful stop")
+    p.set_defaults(func=cmd_stop)
 
     p = sub.add_parser("enter", help="interactive shell (or run args) inside a box")
     p.add_argument("--root", action="store_true", help="run as root inside the box (for package installs)")
