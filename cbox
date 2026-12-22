@@ -2038,11 +2038,17 @@ def cmd_recreate(ns: argparse.Namespace) -> int:
     elif getattr(ns, "entrypoint", None):
         cfg["entrypoint"] = ns.entrypoint
         changed = True
+    if getattr(ns, "cpus", None) is not None:
+        cfg["cpus"] = ns.cpus
+        changed = True
+    if getattr(ns, "memory", None) is not None:
+        cfg["memory"] = ns.memory
+        changed = True
     if changed:
         save_box(cfg)
     recreate_container(cfg, force=getattr(ns, "force", False))
     ensure_running(cfg)
-    print(f"recreated box {ns.name} (rootfs preserved; init/entrypoint refreshed)")
+    print(f"recreated box {ns.name} (rootfs preserved; config/init refreshed)")
     return 0
 
 
@@ -2175,6 +2181,8 @@ def main() -> int:
     p.add_argument("name")
     p.add_argument("--entrypoint", metavar="CMD", help="set the box entrypoint before recreating")
     p.add_argument("--default-entrypoint", action="store_true", help="drop any custom entrypoint and use cbox's reaping default")
+    p.add_argument("--cpus", metavar="N", help="set box CPU count before recreating")
+    p.add_argument("--memory", metavar="SIZE", help="set box memory limit before recreating, e.g. 8G")
     p.add_argument("--force", action="store_true", help="recreate even if the box has running processes")
     p.set_defaults(func=cmd_recreate)
 

@@ -83,8 +83,10 @@ not.  If the box has active processes (other than PID 1 and the keepalive
 sleeper), =cbox recreate= refuses unless you pass =--force=.  Use it to pick
 up the current default reaping PID 1 on an older box, or to apply an explicit
 =--entrypoint CMD=.  =--default-entrypoint= drops a custom entrypoint and falls
-back to cbox's reaping default.  Boxes with no explicit entrypoint just need
-=cbox recreate BOX= (when idle).
+back to cbox's reaping default.  Resource limits are changed the same way:
+=cbox recreate BOX --memory 8G --cpus 8= updates the saved config and rebuilds
+the container so the new limits take effect.  Boxes with no explicit
+entrypoint just need =cbox recreate BOX= (when idle).
 
 ** Custom entrypoint
 
