@@ -1417,10 +1417,10 @@ def ensure_cwd_shared(cfg: dict, allow_home: bool = False) -> dict:
     return cfg
 
 
-def exec_box(cfg: dict, args: list[str], as_root: bool = False) -> int:
-    ensure_running(cfg)
+def build_exec_cmd(cfg: dict, args: list[str], as_root: bool = False,
+                   force_tty: bool = False, workdir: str | None = None) -> list[str]:
     cid = cid_for(cfg["name"])
-    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    tty = force_tty or (sys.stdin.isatty() and sys.stdout.isatty())
     cmd: list[str] = [CONTAINER, "exec"]
     if tty:
         cmd += ["-it"]
@@ -1431,12 +1431,18 @@ def exec_box(cfg: dict, args: list[str], as_root: bool = False) -> int:
     else:
         cmd += ["-u", cfg["user"], "-e", f"HOME={cfg['home']}", "-e", f"USER={cfg['user']}", "-e", f"LOGNAME={cfg['user']}"]
     cmd += env_flags(cfg)
-    cmd += ["-w", workdir_for(cfg, as_root=as_root), cid]
-    if args:
-        cmd += args
-    else:
-        cmd += [detect_shell(cfg), "-l"]
-    return run(cmd).returncode
+    if workdir is None:
+        workdir = workdir_for(cfg, as_root=as_root)
+    cmd += ["-w", workdir, cid]
+    cmd += args
+    return cmd
+
+
+def exec_box(cfg: dict, args: list[str], as_root: bool = False) -> int:
+    ensure_running(cfg)
+    if not args:
+        args = [detect_shell(cfg), "-l"]
+    return run(build_exec_cmd(cfg, args, as_root=as_root)).returncode
 
 
 def snapshot_box(cfg: dict, ref: str | None = None) -> str:
@@ -1684,6 +1690,21 @@ def cmd_run(ns: argparse.Namespace) -> int:
     if ns.share_cwd:
         cfg = ensure_cwd_shared(cfg, allow_home=ns.allow_home)
     return exec_box(cfg, args, as_root=ns.root)
+
+
+def cmd_tramp_shell(ns: argparse.Namespace) -> int:
+    """Exec a command inside a running box for TRAMP (replace cbox process)."""
+    cfg = load_box(ns.name)
+    args = ns.cmd
+    if args and args[0] == "--":
+        args = args[1:]
+    if not args:
+        args = [detect_shell(cfg), "-l"]
+    # TRAMP passes /bin/sh -i for the interactive connection and
+    # /bin/sh -c CMD for direct async processes. Keep a stable workdir
+    # (the box home) so the host cwd cannot accidentally leak into it.
+    cmd = build_exec_cmd(cfg, args, force_tty=True, workdir=cfg.get("home") or "/")
+    os.execv(cmd[0], cmd)
 
 
 def cmd_ls(ns: argparse.Namespace) -> int:
@@ -2097,6 +2118,11 @@ def main() -> int:
     p.add_argument("name")
     p.add_argument("cmd", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("tramp-shell", help="exec a shell command in a running box for TRAMP")
+    p.add_argument("name")
+    p.add_argument("cmd", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_tramp_shell)
 
     p = sub.add_parser("ls", help="list boxes"); p.set_defaults(func=cmd_ls)
     p = sub.add_parser("info", help="show box config"); p.add_argument("name"); p.set_defaults(func=cmd_info)

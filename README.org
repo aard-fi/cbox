@@ -35,6 +35,46 @@ cbox rm dev                     # container, config, snapshot image: gone
 
 Default target path for a mount is the same absolute path as on the host, so paths inside the box match paths in your terminal.
 
+Default target path for a mount is the same absolute path as on the host, so paths inside the box match paths in your terminal.
+
+** TRAMP access
+
+=cbox tramp-shell BOX [CMD ...]= is a thin wrapper around the same =container exec= used by =cbox enter=, for TRAMP.  It does not print banners and replaces itself with =container exec=, so Emacs can talk directly to the box shell without an SSH hop, extra packages, keys, or port forwarding.  The box needs to be running; start it with =cbox start= first.
+
+Register the matching TRAMP method in your Emacs config:
+
+#+begin_src emacs-lisp
+(defcustom cbox-tramp-program "cbox"
+  "Path to the cbox executable used by TRAMP."
+  :type 'string
+  :group 'tramp)
+
+(with-eval-after-load 'tramp
+  (add-to-list 'tramp-methods
+               `("cbox"
+                 (tramp-login-program ,cbox-tramp-program)
+                 (tramp-login-args (("tramp-shell") ("%h") ("%l")))
+                 (tramp-direct-async (,tramp-default-remote-shell "-c"))
+                 (tramp-remote-shell ,tramp-default-remote-shell)
+                 (tramp-remote-shell-login ("-l"))
+                 (tramp-remote-shell-args ("-i" "-c"))
+                 (tramp-completion-use-cache nil))))
+#+end_src
+
+Then open files as =/cbox:devbox:/path/in/box= (or =/cbox:devbox:/home/you/...=).  The remote shell runs with the box user, the box's =HOME=, cbox's standard environment, and the box home as its stable starting directory; direct async commands use the same helper.  Files are edited through TRAMP in Emacs, while box-side processes (git, ssh, etc.) run inside the box with its config and credentials.
+
+If you want TRAMP to spawn each async remote process directly instead of
+multiplexing over the connection shell, opt in connection-locally:
+
+#+begin_src emacs-lisp
+(connection-local-set-profile-variables
+ 'cbox-tramp-direct-async
+ '((tramp-direct-async-process . t)))
+(connection-local-set-profiles
+ '(:application tramp :protocol "cbox")
+ 'cbox-tramp-direct-async)
+#+end_src
+
 =cbox recreate BOX= stops the container, commits its rootfs to
 =cbox-snap-<name>:latest=, recreates it with the box's current config, and
 starts it again; files and installed packages survive, running processes do
