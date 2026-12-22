@@ -140,6 +140,10 @@ cbox create ge --project
 # or point it at another directory
 cbox create ge --project ~/project-cust-ge --env-file ~/work/cust-ge.env
 
+# on macOS pvol images mount under /Volumes/<name>; each volume gets its
+# own host mountpoint while the target inside the box stays ~/project
+cbox create devbox --project /Volumes/devbox --env-file ~/work/devbox.env
+
 cbox run ge -- sh -c 'echo $GIT_CONFIG_GLOBAL $GH_CONFIG_DIR $COPILOT_HOME'
 #+end_src
 
