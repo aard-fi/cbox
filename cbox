@@ -1196,7 +1196,12 @@ def mount_flags(cfg: dict) -> list[str]:
 
 def env_flags(cfg: dict) -> list[str]:
     flags: list[str] = []
-    for k, v in (cfg.get("env") or {}).items():
+    env = dict(cfg.get("env") or {})
+    # Some images build tmux with /run/tmux as its default socket directory;
+    # /run/tmux does not exist in a plain container and the user cannot create
+    # it. /tmp is always writable, unless the box explicitly overrides this.
+    env.setdefault("TMUX_TMPDIR", "/tmp")
+    for k, v in env.items():
         flags += ["-e", f"{k}={v}"]
     # Marker so shell rc files can tell they are inside a cbox box.
     flags += ["-e", f"CBOX_BOX={cfg['name']}"]
