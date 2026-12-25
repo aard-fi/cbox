@@ -7,9 +7,12 @@ with --rw/--ro (or mounted into the image itself).  No $HOME mount, ever.
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as _dt
 import hashlib
+import ipaddress
 import json
+import math
 import os
 import pwd
 import re
@@ -197,15 +200,20 @@ def container_states() -> dict[str, str]:
     return states
 
 
-def container_has_started(cid: str) -> bool:
-    for item in container_list_json():
-        if str(item.get("id") or item.get("ID") or "") != cid:
+def image_exists(ref: str) -> bool | None:
+    """Return True/False when the image list is parseable, None when unknown."""
+    for args in (["image", "list", "--format", "json"], ["image", "ls", "--format", "json"]):
+        p = run([CONTAINER, *args], capture_output=True, text=True)
+        if p.returncode != 0:
             continue
-        status = item.get("status")
-        if isinstance(status, dict) and status.get("startedDate"):
-            return True
-        # fall back to inspect data for other CLI shapes
-    return False
+        try:
+            data = json.loads(p.stdout or "[]")
+        except Exception:
+            return None
+        if isinstance(data, list):
+            return any(ref in json.dumps(item) for item in data)
+        return None
+    return None
 
 
 # ---------- mount policy ----------
@@ -313,6 +321,46 @@ def validate_mounts(mounts: list[dict]) -> None:
     mounts[:] = out
 
 
+def validate_cpus_value(cpus: str) -> None:
+    try:
+        cpus_val = float(cpus)
+    except (TypeError, ValueError):
+        die(f"invalid --cpus value: {cpus!r} (expected a positive number)")
+    if not math.isfinite(cpus_val) or cpus_val <= 0:
+        die(f"invalid --cpus value: {cpus!r} (expected a positive number)")
+
+
+def validate_memory_value(memory: str) -> None:
+    match = re.match(r"^([0-9]+(?:\.[0-9]+)?)([KMGT])i?b?$", str(memory), re.IGNORECASE)
+    if not match or float(match.group(1)) <= 0:
+        die(f"invalid --memory value: {memory!r} (expected e.g. 512M or 4G)")
+
+
+def validate_dns_value(dns: str) -> None:
+    try:
+        ipaddress.ip_address(str(dns))
+    except ValueError:
+        die(f"invalid --dns address: {dns!r}")
+
+
+def validate_box_config(cfg: dict) -> None:
+    """Validate structural config before any destructive container step.
+
+    Value-level validation of --cpus/--memory/--dns happens on the newly
+    supplied flags in apply_box_flags, so legacy saved values do not block
+    recreating an old box.
+    """
+    validate_mounts(list(cfg.get("mounts") or []))
+    for r in cfg.get("relays") or []:
+        for key in ("port", "target_port"):
+            try:
+                port = int(r.get(key))
+            except (TypeError, ValueError):
+                die(f"invalid relay port in config: {r!r}")
+            if not (1 <= port <= 65535):
+                die(f"relay port out of range in config: {r!r}")
+
+
 # ---------- container helpers ----------
 
 def ensure_service() -> None:
@@ -340,7 +388,7 @@ if ! grep -q "^$U:" /etc/passwd 2>/dev/null; then
   fi
 fi
 mkdir -p "$H" "$H/bin" "$H/.local/bin"
-chown "$CB_UID:$CB_GID" "$H" "$H/bin" "$H/.local/bin"
+chown "$CB_UID:$CB_GID" "$H" "$H/bin" "$H/.local" "$H/.local/bin"
 if command -v sudo >/dev/null 2>&1; then
   mkdir -p /etc/sudoers.d
   echo "$U ALL=(ALL) NOPASSWD: ALL" > "/etc/sudoers.d/90-$U"
@@ -685,6 +733,7 @@ def ensure_bdrun_daemon(cfg: dict) -> dict:
     if not socat:
         die("bdrun bridge needs socat on the host (install socat or put it on PATH)")
     daemon_sock = (state_dir / "bdrun.sock").resolve()
+    gateway = box_gateway(cid)
 
     existing = None
     if state_file.exists():
@@ -699,7 +748,7 @@ def ensure_bdrun_daemon(cfg: dict) -> dict:
             and _pid_alive(pid)
             and daemon_sock.exists()
             and existing.get("workdir") == workdir
-            and existing.get("gateway")
+            and existing.get("gateway") == gateway
             and existing.get("port")
             and existing.get("allow", DEFAULT_BDRUN_ALLOW) == list(cfg["bdrun"]["allow"])
             and existing.get("host_bin") == str(host_bin)
@@ -709,7 +758,6 @@ def ensure_bdrun_daemon(cfg: dict) -> dict:
             return existing
         stop_bdrun_daemon(cfg)
 
-    gateway = box_gateway(cid)
     port = free_tcp_port(gateway)
     host_dir = state_dir / "host"
     host_dir.mkdir(parents=True, exist_ok=True)
@@ -1099,6 +1147,23 @@ def ensure_relays(cfg: dict) -> None:
     gateway = box_gateway(cid)
     state_dir = relay_state_dir(cfg["name"])
     state_dir.mkdir(parents=True, exist_ok=True)
+    # Stop colliding relays first: a port may be moving to a different target
+    # (state files are keyed by port-to-target), and the old socat would keep
+    # holding gateway:port and make the new one fail with EADDRINUSE.
+    desired_by_port = {int(spec["port"]): f"127.0.0.1:{int(spec['target_port'])}" for spec in relays}
+    for sf in state_dir.glob("*.json"):
+        try:
+            st = json.loads(sf.read_text())
+            old_pid = int(st.get("pid") or 0)
+            old_gateway = str(st.get("gateway") or "")
+            old_port = int(st.get("port") or 0)
+            old_target = str(st.get("target") or "")
+        except Exception:
+            continue
+        if old_port in desired_by_port and (old_gateway != gateway or old_target != desired_by_port[old_port]):
+            if _relay_pid_matches(old_pid, old_gateway, old_port):
+                _terminate_pid(old_pid)
+            sf.unlink(missing_ok=True)
     active_files: set[str] = set()
     for spec in relays:
         port = int(spec["port"])
@@ -1336,7 +1401,8 @@ done
     return [line.strip() for line in p.stdout.splitlines() if line.strip()]
 
 
-def recreate_container(cfg: dict, force: bool = False) -> None:
+def recreate_container(cfg: dict, force: bool = False, start: bool = True,
+                       on_replace=None, rollback_cfg: dict | None = None) -> None:
     """Recreate the box container with cfg's mounts, preserving its rootfs via commit."""
     cid = cid_for(cfg["name"])
     ensure_service()
@@ -1354,27 +1420,34 @@ def recreate_container(cfg: dict, force: bool = False) -> None:
             if len(procs) > 6:
                 shown += f", ... ({len(procs)} processes)"
             die(f"box {cfg['name']} has active processes ({shown}); stop them first or use --force")
-    started = container_has_started(cid)
+    validate_box_config(cfg)
     slug = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in cfg["name"].lower()) or "box"
     snap = f"cbox-snap-{slug}:latest"
-    image_for_new = cfg["image"]
-    if started:
-        if was_running:
-            p = run([CONTAINER, "stop", cid], capture_output=True, text=True)
-            if p.returncode != 0:
-                if p.stderr:
-                    sys.stderr.write(p.stderr)
-                die(f"failed to stop {cid} to update mounts")
-            if not wait_for_container_state(cid, "stopped"):
-                die(f"{cid} did not reach stopped state after stop; refusing to delete/commit mid-flight")
-        p = run([CONTAINER, "commit", cid, snap], capture_output=True, text=True)
+    if was_running:
+        p = run([CONTAINER, "stop", cid], capture_output=True, text=True)
         if p.returncode != 0:
-            if was_running:
-                run([CONTAINER, "start", cid], capture_output=True)
             if p.stderr:
                 sys.stderr.write(p.stderr)
-            die(f"failed to snapshot box filesystem before updating mounts (if the box's snapshot image is missing, `cbox reset {cfg['name']}` recreates it from the base image, losing in-box state)")
-        image_for_new = snap
+            die(f"failed to stop {cid} to update mounts")
+        if not wait_for_container_state(cid, "stopped"):
+            die(f"{cid} did not reach stopped state after stop; refusing to delete/commit mid-flight")
+    # Always commit before replacing the container.  Gating this on parsed
+    # `container list` metadata (e.g. status.startedDate) is fragile across CLI
+    # versions: if the shape changes, recreate silently falls back to the base
+    # image and wipes the rootfs.  Fail closed instead.
+    p = run([CONTAINER, "commit", cid, snap], capture_output=True, text=True)
+    if p.returncode != 0:
+        if was_running:
+            run([CONTAINER, "start", cid], capture_output=True)
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        die(f"failed to snapshot box filesystem before recreating {cid}; refusing to replace it (container left as-is; snapshot image: {snap}; if the container was never started, remove the box with `cbox rm {cfg['name']}` and recreate it, or use `cbox reset {cfg['name']}` to rebuild from the base image)")
+    image_for_new = snap
+    # The bdrun daemon is bound to the old container's gateway; stop it before
+    # the container disappears so a new network gets a freshly bound daemon.
+    stop_bdrun_daemon(cfg)
+    if rollback_cfg is not None:
+        stop_bdrun_daemon(rollback_cfg)
     # --force is a safety net after the explicit stop above: some init processes
     # ignore SIGTERM, and the old sleep-as-PID-1 boxes needed the runtime to
     # escalate.  The snapshot has already been committed, so deleting is safe.
@@ -1382,17 +1455,42 @@ def recreate_container(cfg: dict, force: bool = False) -> None:
     if p.returncode != 0:
         if p.stderr:
             sys.stderr.write(p.stderr)
-        die(f"failed to replace container {cid} (snapshot image left as {snap})" if started else f"failed to replace container {cid}")
+        die(f"failed to replace container {cid} (snapshot image left as {snap})")
     p = run(create_container_cmd(cfg, image=image_for_new, cid=cid), capture_output=True, text=True)
     if p.returncode != 0:
         if p.stderr:
             sys.stderr.write(p.stderr)
-        die(f"failed to recreate {cid} from snapshot {snap}")
-    p = run([CONTAINER, "start", cid], capture_output=True, text=True)
-    if p.returncode != 0:
-        if p.stderr:
-            sys.stderr.write(p.stderr)
-        die(f"recreated {cid} but failed to start it (snapshot image: {snap})")
+        if rollback_cfg is not None:
+            r = run(create_container_cmd(rollback_cfg, image=image_for_new, cid=cid), capture_output=True, text=True)
+            if r.returncode == 0:
+                restored_daemon = not rollback_cfg.get("bdrun")
+                extra = ""
+                if start:
+                    rs = run([CONTAINER, "start", cid], capture_output=True, text=True)
+                    if rs.returncode != 0:
+                        extra = "; restored container failed to start"
+                    elif rollback_cfg.get("bdrun"):
+                        try:
+                            ensure_bdrun(rollback_cfg)
+                            restored_daemon = True
+                        except (Exception, SystemExit):
+                            restored_daemon = False
+                        if not restored_daemon:
+                            extra = "; bdrun daemon stopped and will refresh on next start/enter"
+                else:
+                    extra = "; restored container left stopped (--no-start)"
+                die(f"failed to recreate {cid} with new config; previous container restored from {snap} (config unchanged{extra})")
+            if r.stderr:
+                sys.stderr.write(r.stderr)
+        die(f"failed to recreate {cid} from snapshot {snap}; rootfs snapshot is preserved at {snap}\nfix the saved config (or its mount sources) and run `cbox restore {cfg['name']}` to recreate the container from the snapshot")
+    if on_replace is not None:
+        on_replace()
+    if start:
+        p = run([CONTAINER, "start", cid], capture_output=True, text=True)
+        if p.returncode != 0:
+            if p.stderr:
+                sys.stderr.write(p.stderr)
+            die(f"recreated {cid} but failed to start it (snapshot image: {snap})")
 
 
 def ensure_cwd_shared(cfg: dict, allow_home: bool = False) -> dict:
@@ -1411,8 +1509,7 @@ def ensure_cwd_shared(cfg: dict, allow_home: bool = False) -> dict:
         new_cfg = dict(cfg)
         new_cfg["mounts"] = mounts
         print(f"cbox: sharing cwd rw: {src} -> {dst} (recreating container, rootfs preserved)", file=sys.stderr)
-        recreate_container(new_cfg)
-        save_box(new_cfg)
+        recreate_container(new_cfg, rollback_cfg=cfg, on_replace=lambda: save_box(new_cfg))
         cfg = new_cfg
     return cfg
 
@@ -1478,6 +1575,224 @@ def snapshot_box(cfg: dict, ref: str | None = None) -> str:
 
 # ---------- commands ----------
 
+def add_box_flags(p: argparse.ArgumentParser, *, updating: bool = False) -> None:
+    """Add the box configuration flags shared by `create` and `recreate`.
+
+    On recreate every flag is optional and merges onto the saved config:
+    mounts/links/env/relays/dns/groups are added (a same-target mount is
+    replaced by an explicit --rw/--ro/--project, a same-port relay is replaced,
+    env keys are overridden); scalars (network, shell, entrypoint, cpus,
+    memory, image, project, bdrun) are replaced when given.  Removing a mount
+    is `cbox unshare`, changing the base image for a later `cbox reset` is
+    `--image`.
+    """
+    p.add_argument("--image", default=None if updating else DEFAULT_IMAGE, help=f"OCI image (default: {DEFAULT_IMAGE}; on recreate only sets the base image used by a later `cbox reset`)")
+    p.add_argument("--group", action="append", default=[], metavar="NAME", help="apply a group preset (repeatable)")
+    p.add_argument("--rw", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-write (repeatable)")
+    p.add_argument("--ro", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-only (repeatable)")
+    p.add_argument("--env", action="append", default=[], metavar="K=V", help="set an env var inside the box (repeatable; overrides group/env-file)")
+    p.add_argument("--project", nargs="?", const="", metavar="DIR", help="mount project/customer volume DIR (default: ~/project) rw at ~/project")
+    p.add_argument("--env-file", action="append", default=[], metavar="FILE", help="load exported KEY=VALUE vars from FILE (repeatable; ~ and $HOME expand to box home)")
+    p.add_argument("--link", action="append", default=[], metavar="TARGET=SOURCE", help="create/overwrite a symlink inside the box (target relative to home; repeatable)")
+    p.add_argument("--cpus", help="number of CPUs (default: container default)")
+    p.add_argument("--memory", help="memory limit, e.g. 4G (default: container default)")
+    p.add_argument("--network", choices=["default", "none"], default=None if updating else "default", help="network mode; none = loopback only")
+    p.add_argument("--dns", action="append", default=[], metavar="IP", help="DNS nameserver for the box (repeatable; default: container network DNS proxy)")
+    p.add_argument("--shell", help="shell to run when entering (default: auto bash/sh)")
+    p.add_argument("--entrypoint", metavar="CMD", help="shell command run as the container init process (default: reaping shell keepalive loop)")
+    p.add_argument("--share-cwd", action="store_true", help="bind-mount the current directory rw")
+    p.add_argument("--relay", action="append", default=[], metavar="PORT[:TARGET_PORT]", help="relay container gateway PORT to host 127.0.0.1:TARGET_PORT (repeatable)")
+    p.add_argument("--bdrun", action="store_true", help="proxy allowed host commands into the box via bdrun (default: git,gh)")
+    p.add_argument("--bdrun-allow", action="append", default=[], metavar="CMD", help="host command to allow through bdrun (repeatable; implies --bdrun and replaces defaults)")
+    p.add_argument("--bdrun-workdir", metavar="DIR", help="host working directory for proxied commands (default: current directory)")
+    p.add_argument("--allow-home", action="store_true", help="allow mounting $HOME, its ancestors, or secret paths (explicit opt-in)")
+    p.add_argument("--no-start", action="store_true", help="create/recreate the container but do not start it")
+
+
+def apply_box_flags(ns: argparse.Namespace, cfg: dict, *, updating: bool) -> dict:
+    """Apply create-style flags onto a fresh (updating=False) or existing cfg."""
+    home = cfg["home"]
+    allow_home = getattr(ns, "allow_home", False)
+    if allow_home:
+        print("cbox: warning: --allow-home: home/secret-path mount refusals overridden", file=sys.stderr)
+
+    mounts = [dict(m) for m in cfg.get("mounts", [])]
+
+    def put_mount(m: dict, *, replace: bool) -> None:
+        for i, cur in enumerate(mounts):
+            if cur["to"] == m["to"]:
+                if replace:
+                    mounts[i] = dict(m)
+                    return
+                if cur["mode"] != m["mode"]:
+                    die(f"conflicting mount modes for {m['to']}")
+                return
+        mounts.append(dict(m))
+
+    own_mounts = [parse_mount(a, "rw", allow_home) for a in ns.rw] + [parse_mount(a, "ro", allow_home) for a in ns.ro]
+    if getattr(ns, "share_cwd", False):
+        _, logical = host_cwd_paths()
+        own_mounts.append(parse_mount(str(logical), "rw", allow_home))
+
+    project_spec = getattr(ns, "project", None)
+    project_cfg = cfg.get("project")
+    if project_spec is not None:
+        raw_src = project_spec if project_spec else str(Path.home() / "project")
+        src = check_mount_source(raw_src, allow_home=allow_home)
+        dst = f"{home}/project"
+        own_mounts.append({"from": str(src), "to": dst, "mode": "rw"})
+        project_cfg = {"from": str(src), "to": dst}
+
+    group_names = list(dict.fromkeys(list(cfg.get("groups") or []) + list(getattr(ns, "group", []) or [])))
+    group_env: dict[str, str] = {}
+    group_links: list[tuple[str, dict[str, str]]] = []
+    own_mount_targets = {m["to"] for m in own_mounts}
+    for gname in getattr(ns, "group", []) or []:
+        g = load_group(gname)
+        for gm in g.get("mounts", []):
+            # Explicit --rw/--ro/--project at a target wins over the group.
+            if gm["to"] in own_mount_targets:
+                continue
+            put_mount(dict(gm), replace=False)
+        group_env.update(g.get("env") or {})
+        group_links.append((gname, g.get("links") or {}))
+
+    # explicit flags win over group mounts for the same target
+    for m in own_mounts:
+        put_mount(m, replace=True)
+
+    if project_cfg:
+        for m in mounts:
+            if m["to"] == project_cfg["to"] and m["from"] != project_cfg["from"]:
+                die(f"project mount {project_cfg['from']} conflicts with existing mount {m['from']} at {m['to']}")
+    validate_mounts(mounts)
+
+    own_env: dict[str, str] = {}
+    for e in ns.env:
+        if "=" not in e:
+            die(f"--env expects KEY=VALUE, got {e!r}")
+        k, v = e.split("=", 1)
+        own_env[k] = v
+
+    file_env: dict[str, str] = {}
+    env_file_paths: list[str] = list(cfg.get("env_files") or [])
+    for spec in getattr(ns, "env_file", []) or []:
+        p = Path(spec).expanduser()
+        if not p.is_file():
+            die(f"env file not found: {p}")
+        p = p.resolve()
+        if str(p) not in env_file_paths:
+            env_file_paths.append(str(p))
+        file_env.update(parse_env_file(p, home))
+
+    env = dict(cfg.get("env") or {})
+    for k, v in group_env.items():
+        env.setdefault(k, v)
+    for k, v in file_env.items():
+        # On recreate a newly passed env-file only fills missing keys; saved
+        # values stay unless explicitly overridden by --env.
+        if updating:
+            env.setdefault(k, v)
+        else:
+            env[k] = v
+    env.update(own_env)
+
+    own_links: dict[str, str] = {}
+    for spec in getattr(ns, "link", []) or []:
+        target, source = parse_link(spec)
+        own_links[target] = source
+    links = dict(cfg.get("links") or {})
+    for gname, glinks in group_links:
+        for target, source in glinks.items():
+            # Explicit --link overrides both saved and group links.
+            if target in own_links:
+                continue
+            if target in links and links[target] != source and target in (cfg.get("links") or {}):
+                die(f"link conflict for {target}: box has {links[target]}, group {gname} has {source}")
+            links[target] = source
+    links.update(own_links)
+
+    relays = [dict(r) for r in cfg.get("relays") or []]
+    for spec in getattr(ns, "relay", []) or []:
+        r = parse_relay(spec)
+        for i, cur in enumerate(relays):
+            if cur["port"] == r["port"]:
+                relays[i] = r
+                break
+        else:
+            relays.append(r)
+
+    dns = list(cfg.get("dns") or [])
+    for d in getattr(ns, "dns", []) or []:
+        validate_dns_value(d)
+        if d not in dns:
+            dns.append(d)
+
+    bdrun_cfg = cfg.get("bdrun")
+    bdrun_allow = list(getattr(ns, "bdrun_allow", []) or [])
+    if getattr(ns, "bdrun", False) or bdrun_allow:
+        allow = list(dict.fromkeys(bdrun_allow or DEFAULT_BDRUN_ALLOW))
+        for cmd in allow:
+            if not BDRUN_CMD_RE.match(cmd):
+                die(f"invalid bdrun command name: {cmd!r}")
+        raw_workdir = getattr(ns, "bdrun_workdir", None)
+        if raw_workdir:
+            workdir = os.path.abspath(os.path.expanduser(raw_workdir))
+        else:
+            _, logical = host_cwd_paths()
+            workdir = str(logical)
+        if not os.path.isdir(workdir):
+            die(f"bdrun working directory does not exist: {workdir}")
+        validate_bdrun_tools()
+        bdrun_cfg = {"allow": allow, "workdir": workdir}
+    elif getattr(ns, "bdrun_workdir", None) and bdrun_cfg:
+        workdir = os.path.abspath(os.path.expanduser(ns.bdrun_workdir))
+        if not os.path.isdir(workdir):
+            die(f"bdrun working directory does not exist: {workdir}")
+        bdrun_cfg = {**bdrun_cfg, "workdir": workdir}
+
+    if getattr(ns, "image", None) is not None:
+        cfg["image"] = ns.image
+    elif not updating:
+        cfg["image"] = DEFAULT_IMAGE
+    if getattr(ns, "cpus", None) is not None:
+        validate_cpus_value(ns.cpus)
+        cfg["cpus"] = ns.cpus
+    elif not updating:
+        cfg["cpus"] = None
+    if getattr(ns, "memory", None) is not None:
+        validate_memory_value(ns.memory)
+        cfg["memory"] = ns.memory
+    elif not updating:
+        cfg["memory"] = None
+    if getattr(ns, "network", None) is not None:
+        cfg["network"] = ns.network
+    elif not updating:
+        cfg["network"] = "default"
+    if getattr(ns, "shell", None) is not None:
+        cfg["shell"] = ns.shell
+    elif not updating:
+        cfg["shell"] = None
+    if getattr(ns, "entrypoint", None) is not None:
+        cfg["entrypoint"] = ns.entrypoint
+    elif not updating:
+        cfg["entrypoint"] = None
+
+    cfg["mounts"] = mounts
+    cfg["env"] = env
+    cfg["dns"] = dns
+    cfg["groups"] = group_names
+    cfg["links"] = links
+    cfg["bdrun"] = bdrun_cfg
+    cfg["relays"] = relays
+    cfg["project"] = project_cfg
+    cfg["env_files"] = env_file_paths
+    if getattr(ns, "dns", []) and cfg.get("network") == "none":
+        die("--dns cannot be used with --network none")
+    validate_box_config(cfg)
+    return cfg
+
+
 def cmd_create(ns: argparse.Namespace) -> int:
     name = ns.name
     if not valid_name(name):
@@ -1498,99 +1813,23 @@ def cmd_create(ns: argparse.Namespace) -> int:
     gid = os.getgid()
     home = f"/home/{user}"
 
-    allow_home = getattr(ns, "allow_home", False)
-    own_mounts = [parse_mount(a, "rw", allow_home) for a in ns.rw] + [parse_mount(a, "ro", allow_home) for a in ns.ro]
-    if getattr(ns, "share_cwd", False):
-        _, logical = host_cwd_paths()
-        own_mounts.append(parse_mount(str(logical), "rw", allow_home))
-    if allow_home:
-        print("cbox: warning: --allow-home: home/secret-path mount refusals overridden", file=sys.stderr)
-
-    own_env: dict[str, str] = {}
-    for e in ns.env:
-        if "=" not in e:
-            die(f"--env expects KEY=VALUE, got {e!r}")
-        k, v = e.split("=", 1)
-        own_env[k] = v
-
-    project_spec = getattr(ns, "project", None)
-    file_env: dict[str, str] = {}
-    env_file_paths: list[Path] = []
-    project_cfg: dict | None = None
-    if project_spec is not None:
-        raw_src = project_spec if project_spec else str(Path.home() / "project")
-        src = check_mount_source(raw_src, allow_home=allow_home)
-        dst = f"{home}/project"
-        own_mounts.append({"from": str(src), "to": dst, "mode": "rw"})
-        project_cfg = {"from": str(src), "to": dst}
-    for spec in getattr(ns, "env_file", []) or []:
-        p = Path(spec).expanduser()
-        if not p.is_file():
-            die(f"env file not found: {p}")
-        p = p.resolve()
-        env_file_paths.append(p)
-        file_env.update(parse_env_file(p, home))
-
-    own_links: dict[str, str] = {}
-    for spec in getattr(ns, "link", []) or []:
-        target, source = parse_link(spec)
-        own_links[target] = source
-
-    relays = [parse_relay(spec) for spec in (getattr(ns, "relay", []) or [])]
-
-    bdrun_allow = list(getattr(ns, "bdrun_allow", []) or [])
-    bdrun_cfg = None
-    if getattr(ns, "bdrun", False) or bdrun_allow:
-        allow = list(dict.fromkeys(bdrun_allow or DEFAULT_BDRUN_ALLOW))
-        for cmd in allow:
-            if not BDRUN_CMD_RE.match(cmd):
-                die(f"invalid bdrun command name: {cmd!r}")
-        raw_workdir = getattr(ns, "bdrun_workdir", None)
-        if raw_workdir:
-            workdir = os.path.abspath(os.path.expanduser(raw_workdir))
-        else:
-            _, logical = host_cwd_paths()
-            workdir = str(logical)
-        if not os.path.isdir(workdir):
-            die(f"bdrun working directory does not exist: {workdir}")
-        validate_bdrun_tools()
-        bdrun_cfg = {"allow": allow, "workdir": workdir}
-
-    group_names = list(getattr(ns, "group", []) or [])
-    group_mounts: list[dict] = []
-    group_env: dict[str, str] = {}
-    group_links: dict[str, str] = {}
-    for gname in group_names:
-        g = load_group(gname)
-        group_mounts += [dict(m) for m in g.get("mounts", [])]
-        group_env.update(g.get("env") or {})
-        group_links.update(g.get("links") or {})
-    mounts = group_mounts + own_mounts
-    if project_cfg:
-        for m in mounts:
-            if m["to"] == project_cfg["to"] and m["from"] != project_cfg["from"]:
-                die(f"project mount {project_cfg['from']} conflicts with existing mount {m['from']} at {m['to']}")
-    validate_mounts(mounts)
-    env = {**group_env, **file_env, **own_env}
-    links = {**group_links, **own_links}
-
     cfg = {
         "name": name,
-        "image": ns.image,
-        "cpus": ns.cpus,
-        "memory": ns.memory,
-        "mounts": mounts,
-        "env": env,
-        "network": ns.network,
-        "dns": list(getattr(ns, "dns", []) or []),
-        "shell": ns.shell,
-        "entrypoint": ns.entrypoint,
-        "groups": list(dict.fromkeys(group_names)),
-        "links": links,
-        "bdrun": bdrun_cfg,
-        "relays": relays,
-        "project": project_cfg,
-        "env_files": [str(p) for p in env_file_paths],
+        "image": DEFAULT_IMAGE,
+        "cpus": None,
+        "memory": None,
+        "mounts": [],
+        "env": {},
+        "network": "default",
+        "dns": [],
+        "shell": None,
+        "entrypoint": None,
+        "groups": [],
+        "links": {},
+        "bdrun": None,
+        "relays": [],
+        "project": None,
+        "env_files": [],
         "user": user,
         "uid": uid,
         "gid": gid,
@@ -1598,22 +1837,29 @@ def cmd_create(ns: argparse.Namespace) -> int:
         "user_ready": False,
         "created": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    apply_box_flags(ns, cfg, updating=False)
 
     # refuse to clobber a leftover container
     states = container_states()
     if cid in states:
         die(f"container {cid} already exists but has no box config; run: container rm -f {cid}")
 
-    cmd = create_container_cmd(cfg, image=ns.image, cid=cid)
+    cmd = create_container_cmd(cfg, image=cfg["image"], cid=cid)
     p = run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
         if p.stderr:
             sys.stderr.write(p.stderr)
         die("container create failed")
     save_box(cfg)
-    print(f"created box {name} ({cid}) from {ns.image}")
+    group_names = cfg["groups"]
+    mounts = cfg["mounts"]
+    links = cfg["links"]
+    relays = cfg["relays"]
+    bdrun_cfg = cfg["bdrun"]
+    env_file_paths = cfg["env_files"]
+    print(f"created box {name} ({cid}) from {cfg['image']}")
     if group_names:
-        print(f"groups: {', '.join(dict.fromkeys(group_names))}")
+        print(f"groups: {', '.join(group_names)}")
     if mounts:
         print("mounts:")
         for m in mounts:
@@ -1624,19 +1870,19 @@ def cmd_create(ns: argparse.Namespace) -> int:
         print("links:")
         for target, source in links.items():
             print(f"  {target} -> {source}")
-    if ns.entrypoint:
-        print(f"entrypoint: {ns.entrypoint}")
+    if cfg.get("entrypoint"):
+        print(f"entrypoint: {cfg['entrypoint']}")
     if relays:
         print("relays: " + ", ".join(f"{r['port']}->127.0.0.1:{r['target_port']}" for r in relays))
     if bdrun_cfg:
         print(f"bdrun: host commands {', '.join(bdrun_cfg['allow'])} (workdir {bdrun_cfg['workdir']})")
     if env_file_paths:
-        print("env files: " + ", ".join(str(p) for p in env_file_paths))
+        print("env files: " + ", ".join(env_file_paths))
     print("no host directories (in particular $HOME) are mounted unless listed above")
-    if ns.network == "none":
+    if cfg["network"] == "none":
         print("network: none (loopback only)")
-    elif ns.dns:
-        print("dns: " + ", ".join(ns.dns))
+    elif cfg["dns"]:
+        print("dns: " + ", ".join(cfg["dns"]))
     if not ns.no_start:
         p = run([CONTAINER, "start", cid], capture_output=True, text=True)
         if p.returncode != 0:
@@ -1843,11 +2089,14 @@ def cmd_unshare(ns: argparse.Namespace) -> int:
     new_mounts = [m for i, m in enumerate(mounts) if i not in idx]
     new_cfg = dict(cfg)
     new_cfg["mounts"] = new_mounts
+    project = new_cfg.get("project")
+    if project and not any(m["to"] == project.get("to") for m in new_mounts):
+        new_cfg["project"] = None
     validate_mounts(new_mounts)
     desc = ", ".join(f"{m['mode']} {m['from']}" + ("" if m["from"] == m["to"] else f" -> {m['to']}") for m in removed)
     print(f"cbox: unsharing {desc} (recreating container, rootfs preserved)", file=sys.stderr)
-    recreate_container(new_cfg)
-    save_box(new_cfg)
+    recreate_container(new_cfg, rollback_cfg=cfg, on_replace=lambda: save_box(new_cfg))
+    ensure_running(new_cfg)
     print(f"unshared {desc} from box {cfg['name']}")
     return 0
 
@@ -1961,8 +2210,10 @@ def cmd_group_apply(ns: argparse.Namespace) -> int:
     new_cfg["groups"] = groups
     if added_mounts:
         print(f"cbox: applying group {ns.group}: adding {len(added_mounts)} mount(s) (recreating container, rootfs preserved)", file=sys.stderr)
-        recreate_container(new_cfg)
-    save_box(new_cfg)
+        recreate_container(new_cfg, rollback_cfg=cfg, on_replace=lambda: save_box(new_cfg))
+        ensure_running(new_cfg)
+    else:
+        save_box(new_cfg)
     if added_links:
         if container_states().get(cid_for(cfg["name"])) == "running":
             ensure_which_shim(new_cfg)
@@ -1976,6 +2227,9 @@ def cmd_group_apply(ns: argparse.Namespace) -> int:
 def cmd_rm(ns: argparse.Namespace) -> int:
     cfg = load_box(ns.name)
     cid = cid_for(cfg["name"])
+    if cid not in container_states() and not getattr(ns, "force", False):
+        snap = f"cbox-snap-{box_slug(cfg['name'])}:latest"
+        die(f"container {cid} is missing; refusing to remove box {cfg['name']} and its rootfs snapshot {snap} without --force (run `cbox restore {cfg['name']}` to recreate the container from the snapshot)")
     run([CONTAINER, "stop", cid], capture_output=True)
     stop_bdrun_daemon(cfg)
     stop_relays(cfg)
@@ -1988,6 +2242,26 @@ def cmd_rm(ns: argparse.Namespace) -> int:
     shutil.rmtree(relay_state_dir(cfg["name"]), ignore_errors=True)
     box_path(cfg["name"]).unlink(missing_ok=True)
     print(f"removed box {cfg['name']}")
+    return 0
+
+
+def cmd_restore(ns: argparse.Namespace) -> int:
+    """Recreate a missing box container from its preserved cbox-snap image."""
+    cfg = load_box(ns.name)
+    cid = cid_for(cfg["name"])
+    ensure_service()
+    if cid in container_states():
+        die(f"container {cid} already exists; use `cbox recreate {cfg['name']}` to update it")
+    snap = f"cbox-snap-{box_slug(cfg['name'])}:latest"
+    if image_exists(snap) is False:
+        die(f"snapshot image {snap} not found; cannot restore box {cfg['name']}")
+    p = run(create_container_cmd(cfg, image=snap, cid=cid), capture_output=True, text=True)
+    if p.returncode != 0:
+        if p.stderr:
+            sys.stderr.write(p.stderr)
+        die(f"failed to restore {cid} from snapshot {snap}; fix the saved config or mount sources and retry `cbox restore {cfg['name']}`")
+    ensure_running(cfg)
+    print(f"restored box {cfg['name']} from snapshot {snap}")
     return 0
 
 
@@ -2026,29 +2300,24 @@ def cmd_snapshot(ns: argparse.Namespace) -> int:
 
 
 def cmd_recreate(ns: argparse.Namespace) -> int:
-    """Recreate a box's container in place, preserving its rootfs and applying current config/init."""
-    cfg = load_box(ns.name)
+    """Recreate a box's container in place, preserving its rootfs and applying flag updates."""
+    old_cfg = load_box(ns.name)
+    cfg = copy.deepcopy(old_cfg)
     if getattr(ns, "default_entrypoint", False) and getattr(ns, "entrypoint", None):
         die("use either --entrypoint or --default-entrypoint, not both")
-    changed = False
+    cfg = apply_box_flags(ns, cfg, updating=True)
     if getattr(ns, "default_entrypoint", False):
-        if "entrypoint" in cfg:
-            cfg.pop("entrypoint", None)
-            changed = True
-    elif getattr(ns, "entrypoint", None):
-        cfg["entrypoint"] = ns.entrypoint
-        changed = True
-    if getattr(ns, "cpus", None) is not None:
-        cfg["cpus"] = ns.cpus
-        changed = True
-    if getattr(ns, "memory", None) is not None:
-        cfg["memory"] = ns.memory
-        changed = True
-    if changed:
-        save_box(cfg)
-    recreate_container(cfg, force=getattr(ns, "force", False))
-    ensure_running(cfg)
-    print(f"recreated box {ns.name} (rootfs preserved; config/init refreshed)")
+        cfg.pop("entrypoint", None)
+    no_start = getattr(ns, "no_start", False)
+    recreate_container(cfg, force=getattr(ns, "force", False), start=not no_start,
+                       on_replace=lambda: save_box(cfg), rollback_cfg=old_cfg)
+    if no_start:
+        stop_bdrun_daemon(cfg)
+        stop_relays(cfg)
+        print(f"recreated box {ns.name} (rootfs preserved; not started)")
+    else:
+        ensure_running(cfg)
+        print(f"recreated box {ns.name} (rootfs preserved; config/init refreshed)")
     return 0
 
 
@@ -2117,27 +2386,7 @@ def main() -> int:
 
     p = sub.add_parser("create", help="create a box")
     p.add_argument("name")
-    p.add_argument("--image", default=DEFAULT_IMAGE, help=f"OCI image (default: {DEFAULT_IMAGE})")
-    p.add_argument("--group", action="append", default=[], metavar="NAME", help="apply a group preset (repeatable)")
-    p.add_argument("--rw", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-write (repeatable)")
-    p.add_argument("--ro", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-only (repeatable)")
-    p.add_argument("--env", action="append", default=[], metavar="K=V", help="set an env var inside the box (repeatable; overrides group/env-file)")
-    p.add_argument("--project", nargs="?", const="", metavar="DIR", help="mount project/customer volume DIR (default: ~/project) rw at ~/project")
-    p.add_argument("--env-file", action="append", default=[], metavar="FILE", help="load exported KEY=VALUE vars from FILE (repeatable; ~ and $HOME expand to box home)")
-    p.add_argument("--link", action="append", default=[], metavar="TARGET=SOURCE", help="create/overwrite a symlink inside the box (target relative to home; repeatable)")
-    p.add_argument("--cpus", help="number of CPUs (default: container default)")
-    p.add_argument("--memory", help="memory limit, e.g. 4G (default: container default)")
-    p.add_argument("--network", choices=["default", "none"], default="default", help="network mode; none = loopback only")
-    p.add_argument("--dns", action="append", default=[], metavar="IP", help="DNS nameserver for the box (repeatable; default: container network DNS proxy)")
-    p.add_argument("--shell", help="shell to run when entering (default: auto bash/sh)")
-    p.add_argument("--entrypoint", metavar="CMD", help="shell command run as the container init process (default: reaping shell keepalive loop)")
-    p.add_argument("--share-cwd", action="store_true", help="bind-mount the current directory rw")
-    p.add_argument("--relay", action="append", default=[], metavar="PORT[:TARGET_PORT]", help="relay container gateway PORT to host 127.0.0.1:TARGET_PORT (repeatable)")
-    p.add_argument("--bdrun", action="store_true", help="proxy allowed host commands into the box via bdrun (default: git,gh)")
-    p.add_argument("--bdrun-allow", action="append", default=[], metavar="CMD", help="host command to allow through bdrun (repeatable; implies --bdrun and replaces defaults)")
-    p.add_argument("--bdrun-workdir", metavar="DIR", help="host working directory for proxied commands (default: current directory)")
-    p.add_argument("--allow-home", action="store_true", help="allow mounting $HOME, its ancestors, or secret paths (explicit opt-in)")
-    p.add_argument("--no-start", action="store_true", help="create the container but do not start it")
+    add_box_flags(p, updating=False)
     p.set_defaults(func=cmd_create)
 
     p = sub.add_parser("start"); p.add_argument("name"); p.set_defaults(func=cmd_start)
@@ -2169,7 +2418,13 @@ def main() -> int:
 
     p = sub.add_parser("ls", help="list boxes"); p.set_defaults(func=cmd_ls)
     p = sub.add_parser("info", help="show box config"); p.add_argument("name"); p.set_defaults(func=cmd_info)
-    p = sub.add_parser("rm", help="stop, delete container, remove box config"); p.add_argument("name"); p.set_defaults(func=cmd_rm)
+    p = sub.add_parser("rm", help="stop, delete container, remove box config")
+    p.add_argument("name")
+    p.add_argument("--force", action="store_true", help="remove the box and its rootfs snapshot even if the container is missing")
+    p.set_defaults(func=cmd_rm)
+    p = sub.add_parser("restore", help="recreate a missing box container from its preserved cbox-snap-<name>:latest image")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_restore)
     p = sub.add_parser("reset", help="discard box rootfs and recreate container from base image (same config/mounts)"); p.add_argument("name"); p.set_defaults(func=cmd_reset)
 
     p = sub.add_parser("snapshot", help="commit a box's rootfs to a local image (running box is restarted)")
@@ -2177,12 +2432,10 @@ def main() -> int:
     p.add_argument("tag", nargs="?", metavar="IMAGE[:TAG]", help="image reference (default: cbox-image-<box>:latest)")
     p.set_defaults(func=cmd_snapshot)
 
-    p = sub.add_parser("recreate", help="recreate a box's container in place, preserving rootfs and applying current init/config")
+    p = sub.add_parser("recreate", help="recreate a box's container in place, preserving rootfs and applying config flags (same flags as create; list/env flags merge onto the saved config)")
     p.add_argument("name")
-    p.add_argument("--entrypoint", metavar="CMD", help="set the box entrypoint before recreating")
+    add_box_flags(p, updating=True)
     p.add_argument("--default-entrypoint", action="store_true", help="drop any custom entrypoint and use cbox's reaping default")
-    p.add_argument("--cpus", metavar="N", help="set box CPU count before recreating")
-    p.add_argument("--memory", metavar="SIZE", help="set box memory limit before recreating, e.g. 8G")
     p.add_argument("--force", action="store_true", help="recreate even if the box has running processes")
     p.set_defaults(func=cmd_recreate)
 

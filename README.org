@@ -77,16 +77,35 @@ multiplexing over the connection shell, opt in connection-locally:
 #+end_src
 
 =cbox recreate BOX= stops the container, commits its rootfs to
-=cbox-snap-<name>:latest=, recreates it with the box's current config, and
-starts it again; files and installed packages survive, running processes do
-not.  If the box has active processes (other than PID 1 and the keepalive
-sleeper), =cbox recreate= refuses unless you pass =--force=.  Use it to pick
-up the current default reaping PID 1 on an older box, or to apply an explicit
+=cbox-snap-<name>:latest=, recreates it with the box's config, and starts it
+again; files and installed packages survive, running processes do not.  It
+accepts the same configuration flags as =cbox create= and merges them onto the
+saved config: =--rw=/=--ro=/=--link=/=--dns=/=--relay=/=--group= are added (an
+explicit mount at the same target wins over a group mount, a relay at the same
+port replaces the old mapping, =--env= overrides existing keys, =--env-file=
+adds missing keys from its file), while =--image=/=--network=/=--shell=/=--entrypoint=/=--cpus=
+=--memory=/=--project=/=--bdrun=*= replace the saved value when given.  The base
+image on =--image= only takes effect on a later =cbox reset=; the rootfs is
+always preserved on recreate.  Use =cbox unshare= to remove a mount.  If the
+box has active processes (other than PID 1 and the keepalive sleeper),
+=cbox recreate= refuses unless you pass =--force=.  Use it to pick up the
+current default reaping PID 1 on an older box, or to apply an explicit
 =--entrypoint CMD=.  =--default-entrypoint= drops a custom entrypoint and falls
 back to cbox's reaping default.  Resource limits are changed the same way:
 =cbox recreate BOX --memory 8G --cpus 8= updates the saved config and rebuilds
-the container so the new limits take effect.  Boxes with no explicit
-entrypoint just need =cbox recreate BOX= (when idle).
+the container so the new limits take effect.  =--no-start= recreates the
+container without starting it (no relays or bdrun daemon are left up).  If
+creating the replacement container fails after the old one is removed, the
+previous container is restored from =cbox-snap-<name>:latest= and the saved
+config is left unchanged; the snapshot image is kept if rollback itself fails.
+A failure while starting the new container or refreshing relays/bdrun after
+creation leaves the recreated container and saved config in place (the snapshot
+image is retained).  If rollback itself fails, fix the saved config/mounts and
+run =cbox restore BOX= to build the container from =cbox-snap-<name>:latest=;
+=cbox rm= refuses to delete a missing container's box config/snapshot without
+=--force=.  Value validation runs on newly passed flags, so legacy saved
+=cpus=/=memory=/=dns= values do not block recreating old boxes.  Boxes with no
+explicit entrypoint just need =cbox recreate BOX= (when idle).
 
 ** Custom entrypoint
 
