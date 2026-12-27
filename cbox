@@ -367,6 +367,16 @@ def ensure_service() -> None:
     p = run([CONTAINER, "system", "status"], capture_output=True, text=True)
     if p.returncode == 0 and "running" in (p.stdout or ""):
         return
+    # `container system status` can exit 1 even while the apiserver is
+    # reachable (seen on container 1.8.0, especially with XDG_CONFIG_HOME
+    # set).  Probe the actual API before declaring the service dead.
+    probe = run([CONTAINER, "list", "--all", "--format", "json"], capture_output=True, text=True)
+    if probe.returncode == 0:
+        try:
+            json.loads(probe.stdout or "[]")
+            return
+        except Exception:
+            pass
     die("container system service is not running; run: container system start")
 
 
@@ -1118,10 +1128,125 @@ def _terminate_pid(pid: int) -> None:
         pass
 
 
+def _relay_state_files():
+    """Yield (path, state) for relay state files owned by all boxes."""
+    root = CFG_ROOT / "relays"
+    if not root.is_dir():
+        return
+    for boxdir in root.iterdir():
+        if not boxdir.is_dir():
+            continue
+        for sf in boxdir.glob("*.json"):
+            try:
+                st = json.loads(sf.read_text())
+            except Exception:
+                continue
+            if isinstance(st, dict):
+                yield sf, st
+
+
+def _relay_pid_referenced(pid: int) -> bool:
+    for _sf, st in _relay_state_files():
+        try:
+            if int(st.get("pid") or 0) == pid:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _known_relay_gateways() -> set[str] | None:
+    """Gateways of boxes that currently have a running container.
+
+    Returns None when the runtime could not be queried, so callers do not
+    mistake a transient error for "no gateways" and sweep live relays.
+    """
+    probe = run([CONTAINER, "list", "--all", "--format", "json"], capture_output=True, text=True)
+    if probe.returncode != 0:
+        return None
+    try:
+        items = json.loads(probe.stdout or "[]")
+    except Exception:
+        return None
+    if not isinstance(items, list):
+        return None
+    states = {}
+    for item in items:
+        ident = item.get("id") or item.get("ID") or item.get("name") or ""
+        status = item.get("status") or item.get("state") or item.get("STATE") or ""
+        if isinstance(status, dict):
+            status = status.get("state", "")
+        states[str(ident)] = str(status).lower()
+    gateways: set[str] = set()
+    if not BOXES.is_dir():
+        return gateways
+    for bp in BOXES.glob("*.json"):
+        try:
+            cfg = json.loads(bp.read_text())
+            cid = cid_for(cfg["name"])
+        except Exception:
+            continue
+        if states.get(cid) != "running":
+            continue
+        try:
+            gw = box_gateway(cid)
+        except SystemExit:
+            continue
+        if gw:
+            gateways.add(gw)
+    return gateways
+
+
+def sweep_stale_relays() -> None:
+    """Reap cbox-shaped socat relays bound to vanished gateways.
+
+    State files are per-box, so relays left behind by a gateway change (Apple
+    container picks a new bridge subnet after a host/runtime restart) or by
+    removed boxes are invisible to the per-box stop logic.  Sweep both state
+    files and exact cbox-style socat processes whose bind IP is not any
+    currently running box's gateway.
+    """
+    gateways = _known_relay_gateways()
+    if gateways is None:
+        return
+    for sf, st in list(_relay_state_files()):
+        try:
+            pid = int(st.get("pid") or 0)
+            gateway = str(st.get("gateway") or "")
+            port = int(st.get("port") or 0)
+        except (TypeError, ValueError):
+            sf.unlink(missing_ok=True)
+            continue
+        alive = _relay_pid_matches(pid, gateway, port)
+        if alive and gateway not in gateways:
+            if not _relay_pid_referenced(pid):
+                _terminate_pid(pid)
+        if not alive or gateway not in gateways:
+            sf.unlink(missing_ok=True)
+    # Also catch relays whose state file was already lost.
+    p = run(["ps", "-eo", "pid=,args="], capture_output=True, text=True)
+    if p.returncode != 0:
+        return
+    pattern = re.compile(
+        r"^\s*(\d+)\s+\S*socat\s+TCP-LISTEN:(\d+),bind=([0-9.]+),reuseaddr,fork\s+TCP:127\.0\.0\.1:(\d+)\s*$"
+    )
+    for line in (p.stdout or "").splitlines():
+        m = pattern.match(line)
+        if not m:
+            continue
+        pid = int(m.group(1))
+        gateway = m.group(3)
+        if gateway in gateways:
+            continue
+        if not _relay_pid_referenced(pid):
+            _terminate_pid(pid)
+
+
 def stop_relays(cfg: dict) -> None:
     state_dir = relay_state_dir(cfg["name"])
     if not state_dir.is_dir():
         return
+    to_maybe_stop: list[tuple[int, str, int]] = []
     for sf in state_dir.glob("*.json"):
         try:
             st = json.loads(sf.read_text())
@@ -1130,9 +1255,11 @@ def stop_relays(cfg: dict) -> None:
             port = int(st.get("port") or 0)
         except Exception:
             pid = gateway = port = 0
-        if _relay_pid_matches(pid, gateway, port):
-            _terminate_pid(pid)
+        to_maybe_stop.append((pid, gateway, port))
         sf.unlink(missing_ok=True)
+    for pid, gateway, port in to_maybe_stop:
+        if _relay_pid_matches(pid, gateway, port) and not _relay_pid_referenced(pid):
+            _terminate_pid(pid)
 
 
 def ensure_relays(cfg: dict) -> None:
@@ -1191,6 +1318,27 @@ def ensure_relays(cfg: dict) -> None:
             if _relay_pid_matches(pid, old_gateway, old_port):
                 _terminate_pid(pid)
             state_file.unlink(missing_ok=True)
+        # Another box on the shared gateway may already provide this exact
+        # forwarding; reuse it and record a state pointer so neither box's
+        # stop_relays kills the relay while the other still wants it.
+        shared = None
+        for _sf, other in _relay_state_files():
+            try:
+                opid = int(other.get("pid") or 0)
+                oport = int(other.get("port") or 0)
+            except (TypeError, ValueError):
+                continue
+            if (
+                other.get("gateway") == gateway
+                and oport == port
+                and other.get("target") == target
+                and _relay_pid_matches(opid, gateway, port)
+            ):
+                shared = other
+                break
+        if shared is not None:
+            state_file.write_text(json.dumps(shared, indent=2) + "\n")
+            continue
         log_file = state_dir / f"relay-{port}-to-{target_port}.log"
         with open(log_file, "wb") as lf:
             proc = subprocess.Popen(
@@ -1245,8 +1393,12 @@ def ensure_running(cfg: dict) -> None:
     setup_user(cfg)
     ensure_which_shim(cfg)
     ensure_links(cfg)
-    ensure_relays(cfg)
-    ensure_bdrun(cfg)
+    sweep_stale_relays()
+    try:
+        ensure_relays(cfg)
+    finally:
+        # bdrun does not depend on relays; still set it up if a relay fails.
+        ensure_bdrun(cfg)
 
 
 def mount_flags(cfg: dict) -> list[str]:
@@ -1972,6 +2124,18 @@ def cmd_run(ns: argparse.Namespace) -> int:
     return exec_box(cfg, args, as_root=ns.root)
 
 
+def cmd_exec(ns: argparse.Namespace) -> int:
+    """Exec in a running box without ensure_running/reconciliation (never starts a stopped box)."""
+    cfg = load_box(ns.name)
+    args = ns.cmd
+    if args and args[0] == "--":
+        args = args[1:]
+    if not args:
+        die("exec needs a command (try: cbox exec NAME -- command ...)")
+    cmd = build_exec_cmd(cfg, args, as_root=ns.root)
+    os.execvp(cmd[0], cmd)
+
+
 def cmd_tramp_shell(ns: argparse.Namespace) -> int:
     """Exec a command inside a running box for TRAMP (replace cbox process)."""
     cfg = load_box(ns.name)
@@ -2410,6 +2574,12 @@ def main() -> int:
     p.add_argument("name")
     p.add_argument("cmd", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("exec", help="exec in a running box skipping ensure_running/sync (never starts a stopped box)")
+    p.add_argument("--root", action="store_true", help="run as root inside the box")
+    p.add_argument("name")
+    p.add_argument("cmd", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_exec)
 
     p = sub.add_parser("tramp-shell", help="exec a shell command in a running box for TRAMP")
     p.add_argument("name")
