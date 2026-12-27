@@ -1108,7 +1108,7 @@ def _relay_pid_matches(pid: int, gateway: str, port: int) -> bool:
     if not pid or not _pid_alive(pid):
         return False
     cmd = _pid_cmdline(pid)
-    return "socat" in cmd and f"TCP-LISTEN:{port},bind={gateway}" in cmd
+    return "socat" in cmd and f"TCP-LISTEN:{port},bind={gateway}," in cmd
 
 
 def _terminate_pid(pid: int) -> None:
@@ -1155,6 +1155,13 @@ def _relay_pid_referenced(pid: int) -> bool:
     return False
 
 
+def _drop_relay_state(sf: Path, pid: int, gateway: str, port: int) -> None:
+    """Remove an owned relay state and stop its process if no other box uses it."""
+    sf.unlink(missing_ok=True)
+    if _relay_pid_matches(pid, gateway, port) and not _relay_pid_referenced(pid):
+        _terminate_pid(pid)
+
+
 def _known_relay_gateways() -> set[str] | None:
     """Gateways of boxes that currently have a running container.
 
@@ -1190,10 +1197,11 @@ def _known_relay_gateways() -> set[str] | None:
             continue
         try:
             gw = box_gateway(cid)
-        except SystemExit:
-            continue
-        if gw:
-            gateways.add(gw)
+        except (SystemExit, Exception):
+            return None
+        if not gw:
+            return None
+        gateways.add(gw)
     return gateways
 
 
@@ -1218,25 +1226,24 @@ def sweep_stale_relays() -> None:
             sf.unlink(missing_ok=True)
             continue
         alive = _relay_pid_matches(pid, gateway, port)
-        if alive and gateway not in gateways:
-            if not _relay_pid_referenced(pid):
-                _terminate_pid(pid)
         if not alive or gateway not in gateways:
-            sf.unlink(missing_ok=True)
+            _drop_relay_state(sf, pid, gateway, port)
     # Also catch relays whose state file was already lost.
-    p = run(["ps", "-eo", "pid=,args="], capture_output=True, text=True)
+    p = run(["ps", "-A", "-o", "uid=,pid=,args="], capture_output=True, text=True)
     if p.returncode != 0:
         return
     pattern = re.compile(
-        r"^\s*(\d+)\s+\S*socat\s+TCP-LISTEN:(\d+),bind=([0-9.]+),reuseaddr,fork\s+TCP:127\.0\.0\.1:(\d+)\s*$"
+        r"^\s*(\d+)\s+(\d+)\s+\S*socat\s+TCP-LISTEN:(\d+),bind=([0-9.]+),reuseaddr,fork\s+TCP:127\.0\.0\.1:(\d+)\s*$"
     )
+    own_uid = os.getuid()
     for line in (p.stdout or "").splitlines():
         m = pattern.match(line)
         if not m:
             continue
-        pid = int(m.group(1))
-        gateway = m.group(3)
-        if gateway in gateways:
+        uid = int(m.group(1))
+        pid = int(m.group(2))
+        gateway = m.group(4)
+        if uid != own_uid or gateway in gateways:
             continue
         if not _relay_pid_referenced(pid):
             _terminate_pid(pid)
@@ -1288,9 +1295,7 @@ def ensure_relays(cfg: dict) -> None:
         except Exception:
             continue
         if old_port in desired_by_port and (old_gateway != gateway or old_target != desired_by_port[old_port]):
-            if _relay_pid_matches(old_pid, old_gateway, old_port):
-                _terminate_pid(old_pid)
-            sf.unlink(missing_ok=True)
+            _drop_relay_state(sf, old_pid, old_gateway, old_port)
     active_files: set[str] = set()
     for spec in relays:
         port = int(spec["port"])
@@ -1315,9 +1320,7 @@ def ensure_relays(cfg: dict) -> None:
                 and existing.get("target") == target
             ):
                 continue
-            if _relay_pid_matches(pid, old_gateway, old_port):
-                _terminate_pid(pid)
-            state_file.unlink(missing_ok=True)
+            _drop_relay_state(state_file, pid, old_gateway, old_port)
         # Another box on the shared gateway may already provide this exact
         # forwarding; reuse it and record a state pointer so neither box's
         # stop_relays kills the relay while the other still wants it.
@@ -1371,11 +1374,9 @@ def ensure_relays(cfg: dict) -> None:
                 pid = int(st.get("pid") or 0)
                 gateway_old = str(st.get("gateway") or "")
                 port_old = int(st.get("port") or 0)
-                if _relay_pid_matches(pid, gateway_old, port_old):
-                    _terminate_pid(pid)
             except Exception:
-                pass
-            sf.unlink(missing_ok=True)
+                pid, gateway_old, port_old = 0, "", 0
+            _drop_relay_state(sf, pid, gateway_old, port_old)
 
 
 def ensure_running(cfg: dict) -> None:
@@ -1393,8 +1394,8 @@ def ensure_running(cfg: dict) -> None:
     setup_user(cfg)
     ensure_which_shim(cfg)
     ensure_links(cfg)
-    sweep_stale_relays()
     try:
+        sweep_stale_relays()
         ensure_relays(cfg)
     finally:
         # bdrun does not depend on relays; still set it up if a relay fails.
