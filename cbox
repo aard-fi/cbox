@@ -1145,7 +1145,7 @@ def _relay_state_files():
                 yield sf, st
 
 
-def _relay_pid_referenced(pid: int, gateway: str = "", port: int = 0) -> bool:
+def _relay_pid_referenced(pid: int, gateway: str = "", port: int = 0, target: str = "") -> bool:
     for _sf, st in _relay_state_files():
         try:
             if int(st.get("pid") or 0) != pid:
@@ -1155,16 +1155,18 @@ def _relay_pid_referenced(pid: int, gateway: str = "", port: int = 0) -> bool:
                 or int(st.get("port") or 0) != port
             ):
                 continue
+            if target and str(st.get("target") or "") != target:
+                continue
             return True
         except (TypeError, ValueError):
             continue
     return False
 
 
-def _drop_relay_state(sf: Path, pid: int, gateway: str, port: int) -> None:
+def _drop_relay_state(sf: Path, pid: int, gateway: str, port: int, target: str = "") -> None:
     """Remove an owned relay state and stop its process if no other box uses it."""
     sf.unlink(missing_ok=True)
-    if _relay_pid_matches(pid, gateway, port) and not _relay_pid_referenced(pid, gateway, port):
+    if _relay_pid_matches(pid, gateway, port) and not _relay_pid_referenced(pid, gateway, port, target):
         _terminate_pid(pid)
 
 
@@ -1232,12 +1234,13 @@ def sweep_stale_relays() -> None:
             pid = int(st.get("pid") or 0)
             gateway = str(st.get("gateway") or "")
             port = int(st.get("port") or 0)
+            target = str(st.get("target") or "")
         except (TypeError, ValueError):
             sf.unlink(missing_ok=True)
             continue
         alive = _relay_pid_matches(pid, gateway, port)
         if not alive or gateway not in gateways:
-            _drop_relay_state(sf, pid, gateway, port)
+            _drop_relay_state(sf, pid, gateway, port, target)
     # Also catch relays whose state file was already lost.
     p = run(["ps", "-ww", "-A", "-o", "uid=,pid=,args="], capture_output=True, text=True)
     if p.returncode != 0:
@@ -1252,10 +1255,12 @@ def sweep_stale_relays() -> None:
             continue
         uid = int(m.group(1))
         pid = int(m.group(2))
+        port = int(m.group(3))
         gateway = m.group(4)
+        target = f"127.0.0.1:{m.group(5)}"
         if uid != own_uid or gateway in gateways:
             continue
-        if not _relay_pid_referenced(pid):
+        if not _relay_pid_referenced(pid, gateway, port, target):
             _terminate_pid(pid)
 
 
@@ -1263,19 +1268,21 @@ def stop_relays(cfg: dict) -> None:
     state_dir = relay_state_dir(cfg["name"])
     if not state_dir.is_dir():
         return
-    to_maybe_stop: list[tuple[int, str, int]] = []
+    to_maybe_stop: list[tuple[int, str, int, str]] = []
     for sf in state_dir.glob("*.json"):
         try:
             st = json.loads(sf.read_text())
             pid = int(st.get("pid") or 0)
             gateway = str(st.get("gateway") or "")
             port = int(st.get("port") or 0)
+            target = str(st.get("target") or "")
         except Exception:
             pid = gateway = port = 0
-        to_maybe_stop.append((pid, gateway, port))
+            target = ""
+        to_maybe_stop.append((pid, gateway, port, target))
         sf.unlink(missing_ok=True)
-    for pid, gateway, port in to_maybe_stop:
-        if _relay_pid_matches(pid, gateway, port) and not _relay_pid_referenced(pid, gateway, port):
+    for pid, gateway, port, target in to_maybe_stop:
+        if _relay_pid_matches(pid, gateway, port) and not _relay_pid_referenced(pid, gateway, port, target):
             _terminate_pid(pid)
 
 
@@ -1305,7 +1312,7 @@ def ensure_relays(cfg: dict) -> None:
         except Exception:
             continue
         if old_port in desired_by_port and (old_gateway != gateway or old_target != desired_by_port[old_port]):
-            _drop_relay_state(sf, old_pid, old_gateway, old_port)
+            _drop_relay_state(sf, old_pid, old_gateway, old_port, old_target)
     active_files: set[str] = set()
     for spec in relays:
         port = int(spec["port"])
@@ -1330,7 +1337,7 @@ def ensure_relays(cfg: dict) -> None:
                 and existing.get("target") == target
             ):
                 continue
-            _drop_relay_state(state_file, pid, old_gateway, old_port)
+            _drop_relay_state(state_file, pid, old_gateway, old_port, str(existing.get("target") or ""))
         # Another box on the shared gateway may already provide this exact
         # forwarding; reuse it and record a state pointer so neither box's
         # stop_relays kills the relay while the other still wants it.
@@ -1384,9 +1391,10 @@ def ensure_relays(cfg: dict) -> None:
                 pid = int(st.get("pid") or 0)
                 gateway_old = str(st.get("gateway") or "")
                 port_old = int(st.get("port") or 0)
+                target_old = str(st.get("target") or "")
             except Exception:
-                pid, gateway_old, port_old = 0, "", 0
-            _drop_relay_state(sf, pid, gateway_old, port_old)
+                pid, gateway_old, port_old, target_old = 0, "", 0, ""
+            _drop_relay_state(sf, pid, gateway_old, port_old, target_old)
 
 
 def ensure_running(cfg: dict) -> None:
