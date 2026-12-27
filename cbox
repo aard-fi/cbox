@@ -1145,11 +1145,17 @@ def _relay_state_files():
                 yield sf, st
 
 
-def _relay_pid_referenced(pid: int) -> bool:
+def _relay_pid_referenced(pid: int, gateway: str = "", port: int = 0) -> bool:
     for _sf, st in _relay_state_files():
         try:
-            if int(st.get("pid") or 0) == pid:
-                return True
+            if int(st.get("pid") or 0) != pid:
+                continue
+            if gateway and (
+                str(st.get("gateway") or "") != gateway
+                or int(st.get("port") or 0) != port
+            ):
+                continue
+            return True
         except (TypeError, ValueError):
             continue
     return False
@@ -1158,7 +1164,7 @@ def _relay_pid_referenced(pid: int) -> bool:
 def _drop_relay_state(sf: Path, pid: int, gateway: str, port: int) -> None:
     """Remove an owned relay state and stop its process if no other box uses it."""
     sf.unlink(missing_ok=True)
-    if _relay_pid_matches(pid, gateway, port) and not _relay_pid_referenced(pid):
+    if _relay_pid_matches(pid, gateway, port) and not _relay_pid_referenced(pid, gateway, port):
         _terminate_pid(pid)
 
 
@@ -1195,6 +1201,10 @@ def _known_relay_gateways() -> set[str] | None:
             continue
         if states.get(cid) != "running":
             continue
+        # --network none has no default route/gateway, and boxes without
+        # relays do not bind listeners; skip both when collecting guard IPs.
+        if cfg.get("network") == "none" or not cfg.get("relays"):
+            continue
         try:
             gw = box_gateway(cid)
         except (SystemExit, Exception):
@@ -1229,7 +1239,7 @@ def sweep_stale_relays() -> None:
         if not alive or gateway not in gateways:
             _drop_relay_state(sf, pid, gateway, port)
     # Also catch relays whose state file was already lost.
-    p = run(["ps", "-A", "-o", "uid=,pid=,args="], capture_output=True, text=True)
+    p = run(["ps", "-ww", "-A", "-o", "uid=,pid=,args="], capture_output=True, text=True)
     if p.returncode != 0:
         return
     pattern = re.compile(
@@ -1265,7 +1275,7 @@ def stop_relays(cfg: dict) -> None:
         to_maybe_stop.append((pid, gateway, port))
         sf.unlink(missing_ok=True)
     for pid, gateway, port in to_maybe_stop:
-        if _relay_pid_matches(pid, gateway, port) and not _relay_pid_referenced(pid):
+        if _relay_pid_matches(pid, gateway, port) and not _relay_pid_referenced(pid, gateway, port):
             _terminate_pid(pid)
 
 
