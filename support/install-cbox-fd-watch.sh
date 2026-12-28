@@ -90,7 +90,7 @@ if [ ! -f "$SRC/cbox" ]; then
   exit 1
 fi
 
-CFG_ROOT=$("$PYTHON" - "$HOME" "$SRC" "$SCRIPT_DIR" "$DEST" \
+CFG_ROOT=$("$PYTHON" -I - "$HOME" "$SRC" "$SCRIPT_DIR" "$DEST" \
   "$HOME/.config/cbox" "$HOME/Library/LaunchAgents" "$PYTHON" <<'PY'
 import json
 import os
@@ -119,6 +119,7 @@ if cfg_root not in protected:
 tool_roots = [
     "/opt/homebrew", "/usr/local", "/opt/local", "/usr", "/bin", "/sbin",
     "/nix", "/run/current-system", "/etc/profiles/per-user",
+    "/Library/Developer",
     str(home / ".local/bin"), str(home / "bin"),
 ]
 for root in tool_roots:
@@ -168,7 +169,7 @@ PY
 )
 
 mkdir -p "$DEST" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
-"$PYTHON" - "$PLIST" "$PYTHON" "$DEST" "$HOME" "$CFG_ROOT" <<'PY'
+"$PYTHON" -I - "$PLIST" "$PYTHON" "$DEST" "$HOME" "$CFG_ROOT" <<'PY'
 import os
 import plistlib
 import sys

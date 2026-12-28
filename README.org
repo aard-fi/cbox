@@ -158,7 +158,7 @@ cbox group show ai
 cbox group rm ai
 #+end_src
 
-Groups are just saved mount/env presets.  They are copied into the box's config when applied, so later edits to the group don't change existing boxes.  =--allow-home= is needed when a preset touches =$HOME= or paths under =~/.ssh=, =~/.gnupg=, etc. — that's the explicit "yes, I meant it" flag.
+Groups are just saved mount/env presets.  They are copied into the box's config when applied, so later edits to the group don't change existing boxes.  =--allow-home= is needed when a preset touches sensitive home subpaths such as =~/.ssh=, =~/.gnupg=, etc. — that's the explicit "yes, I meant it" flag. Whole-home and ancestor mounts, =/=, and protected host paths are always refused regardless of =--allow-home=.
 
 ** Project volumes and env files
 
@@ -239,7 +239,7 @@ Relays are stored in the box config and (re)started with =cbox start=; =cbox sto
 
 ** What cbox refuses to mount by default
 
-No =$HOME=, no ancestors of =$HOME=, no =/=, and no overlap with secret trees (=~/.ssh=, =~/.gnupg=, =~/.aws=, =~/.kube=, =~/.docker=, =~/.config/gcloud=, =~/.netrc=, =~/.git-credentials=, =~/.config/bdrun=, =~/.bdrun=). Host-executed artifacts and state (=~/.local/libexec/cbox=, =~/.config/cbox=, =~/Library/LaunchAgents=) and host tool directories (=/opt/homebrew=, =/usr/local=, =/usr=, =/bin=, =/sbin=, =/nix=, =~/.local/bin=, =~/bin=, etc.) are refused even with =--allow-home= because a rw mount there lets a box replace host commands or the binaries the host helpers execute. Override the other sensitive paths per invocation with =--allow-home= (still refuses =/=).  Host env vars are not inherited; only =--env=, group env, and parsed =--env-file= files are passed.
+No =$HOME=, no ancestors of =$HOME=, no =/=, and no overlap with secret trees (=~/.ssh=, =~/.gnupg=, =~/.aws=, =~/.kube=, =~/.docker=, =~/.config/gcloud=, =~/.netrc=, =~/.git-credentials=, =~/.config/bdrun=, =~/.bdrun=). Whole-home/ancestor mounts and =/= are always refused. Host-executed artifacts and state (=~/.local/libexec/cbox=, =~/.config/cbox=, =~/Library/LaunchAgents=) and host tool directories (=/opt/homebrew=, =/usr/local=, =/usr=, =/bin=, =/sbin=, =/nix=, =/Library/Developer=, =~/.local/bin=, =~/bin=, etc.) are refused even with =--allow-home= because a rw mount there lets a box replace host commands or the binaries the host helpers execute. =--allow-home= only overrides the remaining sensitive home subpaths (e.g. =~/.ssh=). Host env vars are not inherited; only =--env=, group env, and parsed =--env-file= files are passed.
 
 ** Gotchas
 

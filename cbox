@@ -268,6 +268,7 @@ HOST_TOOL_ROOTS = [
     Path("/nix"),
     Path("/run/current-system"),
     Path("/etc/profiles/per-user"),
+    Path("/Library/Developer"),
     Path.home() / ".local/bin",
     Path.home() / "bin",
 ]
@@ -294,10 +295,10 @@ def check_mount_source(raw: str, allow_home: bool = False) -> Path:
     home = Path.home().resolve()
     if p == Path("/"):
         die("refusing to mount / (be explicit)")
+    if p == home or p in home.parents:
+        die(f"refusing to mount home or an ancestor of home: {p} (always refused; --allow-home only overrides remaining sensitive home subpaths)")
     check_protected_host_path(str(p))
     if not allow_home:
-        if p == home or p in home.parents:
-            die(f"refusing to mount home or an ancestor of home: {p} (use --allow-home to override)")
         for s in SENSITIVE:
             s = s.resolve()
             if _near(p, s):
@@ -1831,7 +1832,7 @@ def add_box_flags(p: argparse.ArgumentParser, *, updating: bool = False) -> None
     p.add_argument("--bdrun", action="store_true", help="proxy allowed host commands into the box via bdrun (default: git,gh)")
     p.add_argument("--bdrun-allow", action="append", default=[], metavar="CMD", help="host command to allow through bdrun (repeatable; implies --bdrun and replaces defaults)")
     p.add_argument("--bdrun-workdir", metavar="DIR", help="host working directory for proxied commands (default: current directory)")
-    p.add_argument("--allow-home", action="store_true", help="allow mounting $HOME, its ancestors, or secret paths (explicit opt-in)")
+    p.add_argument("--allow-home", action="store_true", help="allow sensitive home subpaths (e.g. ~/.ssh); whole home, ancestors, and protected host paths stay refused")
     p.add_argument("--no-start", action="store_true", help="create/recreate the container but do not start it")
 
 
@@ -1840,7 +1841,7 @@ def apply_box_flags(ns: argparse.Namespace, cfg: dict, *, updating: bool) -> dic
     home = cfg["home"]
     allow_home = getattr(ns, "allow_home", False)
     if allow_home:
-        print("cbox: warning: --allow-home: home/secret-path mount refusals overridden", file=sys.stderr)
+        print("cbox: warning: --allow-home: sensitive home-subpath refusals overridden (whole-home/ancestors and protected paths remain refused)", file=sys.stderr)
 
     mounts = [dict(m) for m in cfg.get("mounts", [])]
 
@@ -2790,7 +2791,7 @@ def cmd_group_create(ns: argparse.Namespace) -> int:
         target, source = parse_link(spec)
         links[target] = source
     if allow_home:
-        print("cbox: warning: --allow-home: group preset may mount home/secret paths", file=sys.stderr)
+        print("cbox: warning: --allow-home: group preset may mount sensitive home subpaths (whole-home/ancestors and protected paths remain refused)", file=sys.stderr)
     g = {
         "name": name,
         "mounts": mounts,
@@ -3075,7 +3076,7 @@ def main() -> int:
     p = sub.add_parser("enter", help="interactive shell (or run args) inside a box")
     p.add_argument("--root", action="store_true", help="run as root inside the box (for package installs)")
     p.add_argument("--share-cwd", action="store_true", help="bind-mount cwd rw into the box (recreates container if needed, keeping its rootfs)")
-    p.add_argument("--allow-home", action="store_true", help="allow sharing/mounting $HOME, its ancestors, or secret paths (explicit opt-in)")
+    p.add_argument("--allow-home", action="store_true", help="allow sharing sensitive home subpaths (e.g. ~/.ssh); whole home, ancestors, and protected paths stay refused")
     p.add_argument("name")
     p.add_argument("cmd", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_enter)
@@ -3083,7 +3084,7 @@ def main() -> int:
     p = sub.add_parser("run", help="run a command inside a box")
     p.add_argument("--root", action="store_true", help="run as root inside the box (for package installs)")
     p.add_argument("--share-cwd", action="store_true", help="bind-mount cwd rw into the box (recreates container if needed, keeping its rootfs)")
-    p.add_argument("--allow-home", action="store_true", help="allow sharing/mounting $HOME, its ancestors, or secret paths (explicit opt-in)")
+    p.add_argument("--allow-home", action="store_true", help="allow sharing sensitive home subpaths (e.g. ~/.ssh); whole home, ancestors, and protected paths stay refused")
     p.add_argument("name")
     p.add_argument("cmd", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_run)
@@ -3141,7 +3142,7 @@ def main() -> int:
     p.add_argument("--ro", action="append", default=[], metavar="HOST[:DST]", help="bind mount read-only (repeatable)")
     p.add_argument("--env", action="append", default=[], metavar="K=V", help="default env var (repeatable)")
     p.add_argument("--link", action="append", default=[], metavar="TARGET=SOURCE", help="symlink inside boxes using the group (target relative to home; repeatable)")
-    p.add_argument("--allow-home", action="store_true", help="allow mounting $HOME, its ancestors, or secret paths in the preset")
+    p.add_argument("--allow-home", action="store_true", help="allow mounting sensitive home subpaths in the preset; whole home, ancestors, and protected paths stay refused")
     p.set_defaults(func=cmd_group_create)
     p = gsub.add_parser("ls", help="list group presets"); p.set_defaults(func=cmd_group_ls)
     p = gsub.add_parser("show", help="show a group preset as JSON"); p.add_argument("name"); p.set_defaults(func=cmd_group_show)
