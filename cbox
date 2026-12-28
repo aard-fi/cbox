@@ -190,9 +190,13 @@ def container_list_json() -> list[dict]:
         return []
 
 
-def container_states_checked() -> dict[str, str] | None:
+def container_states_checked(timeout: float = 15.0) -> dict[str, str] | None:
     """Return container states, or None if the runtime list query failed."""
-    p = run([CONTAINER, "list", "--all", "--format", "json"], capture_output=True, text=True)
+    try:
+        p = run([CONTAINER, "list", "--all", "--format", "json"],
+                capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if p.returncode != 0:
         return None
     try:
@@ -251,6 +255,15 @@ SENSITIVE = [
     Path.home() / ".bdrun",
 ]
 
+# Host-executed runtime artifacts and LaunchAgents are never safe to expose to
+# a box: a rw mount here lets the guest replace a command the host will run.
+HOST_PROTECTED = [
+    Path.home() / ".local/libexec/cbox",
+    Path.home() / ".config/cbox",
+    CFG_ROOT,
+    Path.home() / "Library/LaunchAgents",
+]
+
 
 def check_mount_source(raw: str, allow_home: bool = False) -> Path:
     p = Path(raw).expanduser().resolve()
@@ -259,6 +272,10 @@ def check_mount_source(raw: str, allow_home: bool = False) -> Path:
     home = Path.home().resolve()
     if p == Path("/"):
         die("refusing to mount / (be explicit)")
+    for s in HOST_PROTECTED:
+        s = s.resolve()
+        if _near(p, s):
+            die(f"refusing to mount protected host path or its container: {p} (conflicts with {s})")
     if not allow_home:
         if p == home or p in home.parents:
             die(f"refusing to mount home or an ancestor of home: {p} (use --allow-home to override)")
@@ -2138,6 +2155,7 @@ FD_PROBE_INTERVAL = 120.0
 FD_RECLAIM_COOLDOWN = 300.0
 FD_BOX_ABS_THRESHOLD = 5000
 FD_BOX_DELTA_THRESHOLD = 2000
+FD_HOST_FALLBACK_THRESHOLD = 2500
 FD_HOST_PRESSURE_FRACTION = 0.5
 FD_STATE_FILE = CFG_ROOT / "fd-watch.json"
 FD_LOCK_FILE = CFG_ROOT / "fd-watch.lock"
@@ -2249,9 +2267,21 @@ def _fd_watch_lock():
     try:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        try:
+            fh.seek(0)
+            holder = fh.read().strip()
+        except OSError:
+            holder = ""
         fh.close()
-        return None
-    return fh
+        return None, holder
+    try:
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()} {time.time():.0f}\n")
+        fh.flush()
+    except OSError:
+        pass
+    return fh, ""
 
 
 def cmd_reclaim(ns: argparse.Namespace) -> int:
@@ -2291,8 +2321,26 @@ def cmd_reclaim(ns: argparse.Namespace) -> int:
 
 def reclaim_if_needed(ns: argparse.Namespace) -> int:
     """Periodic watcher entry point: probe cheaply, reclaim only hot boxes."""
-    lock = _fd_watch_lock()
+    lock, holder = _fd_watch_lock()
     if lock is None:
+        now = time.time()
+        detail = ""
+        if holder:
+            parts = holder.split()
+            pid = parts[0] if parts else "?"
+            age = None
+            if len(parts) > 1:
+                try:
+                    age = max(now - float(parts[1]), 0)
+                except ValueError:
+                    pass
+            detail = f" (held by pid {pid}"
+            if age is not None:
+                detail += f", age {age:.0f}s"
+                if age >= FD_PROBE_INTERVAL:
+                    detail += ", stale?"
+            detail += ")"
+        print(f"cbox: fd-watch lock busy; skipping tick{detail}", file=sys.stderr)
         return 0
     try:
         states = container_states_checked()
@@ -2300,18 +2348,25 @@ def reclaim_if_needed(ns: argparse.Namespace) -> int:
             print("cbox: failed to query container states", file=sys.stderr)
             return 1
         if ns.names:
+            all_boxes = None
             targets = [(name, load_box(name)) for name in ns.names]
         else:
-            targets = [(name, cfg) for name, cfg in load_all().items() if cfg.get("mounts")]
+            all_boxes = load_all()
+            targets = [(name, cfg) for name, cfg in all_boxes.items() if cfg.get("mounts")]
         now = time.time()
         host = host_fd_stats()
         fraction = host.get("fraction")
         host_alarm = fraction is not None and fraction >= FD_HOST_PRESSURE_FRACTION
         state = _load_fd_state()
+        state.pop("last_probe", None)
         boxes = state.setdefault("boxes", {})
+        if all_boxes is not None:
+            for stale in list(boxes):
+                if stale not in all_boxes:
+                    boxes.pop(stale, None)
         failed = False
         running: list[tuple[str, str]] = []
-        for name, cfg in targets:
+        for name, _cfg in targets:
             st = states.get(cid_for(name), "missing")
             if st != "running":
                 if ns.names:
@@ -2319,58 +2374,85 @@ def reclaim_if_needed(ns: argparse.Namespace) -> int:
                     failed = True
                 continue
             running.append((name, cid_for(name)))
-        last_probe = float(state.get("last_probe") or 0)
-        need_probe = host_alarm or (now - last_probe >= FD_PROBE_INTERVAL) or any(
-            not isinstance(boxes.get(name), dict) or boxes.get(name, {}).get("fuse_inode") is None
-            for name, _cid in running
-        )
         state["last_check"] = now
         state["host"] = host
-        if not need_probe:
-            _save_fd_state(state)
-            return 1 if failed else 0
-        probes: dict[str, tuple[int, int | None]] = {}
-        for name, cid in running:
-            val, err = probe_fuse_inode(cid)
+        probe_names: list[str] = []
+        for name, _cid in running:
             entry = boxes.get(name)
             if not isinstance(entry, dict):
                 entry = {}
                 boxes[name] = entry
+            last = entry.get("last_probe")
+            try:
+                last_probe = float(last) if last is not None else 0.0
+            except (TypeError, ValueError):
+                last_probe = 0.0
+            due = now - last_probe >= FD_PROBE_INTERVAL
+            # A box whose last probe errored waits out the interval even during
+            # a host alarm so one wedged box cannot force every box to re-probe.
+            if host_alarm and not entry.get("last_error"):
+                due = True
+            if due:
+                probe_names.append(name)
+        if not probe_names:
+            _save_fd_state(state)
+            return 1 if failed else 0
+        probes: dict[str, tuple[int, int | None]] = {}
+        for name in probe_names:
+            cid = cid_for(name)
+            val, err = probe_fuse_inode(cid)
+            entry = boxes[name]
+            entry["last_probe"] = now
             if err is not None:
                 entry["last_error"] = err
+                try:
+                    failures = int(entry.get("probe_failures") or 0) + 1
+                except (TypeError, ValueError):
+                    failures = 1
+                entry["probe_failures"] = failures
                 print(f"{name}: probe failed: {err}", file=sys.stderr)
                 failed = True
                 continue
             entry["last_error"] = None
+            entry["probe_failures"] = 0
             prev = entry.get("fuse_inode")
             if not isinstance(prev, int):
                 prev = None
             entry["fuse_inode"] = val
-            entry["last_probe"] = now
             probes[name] = (val, prev)
-        state["last_probe"] = now
-        candidates: list[str] = []
+        candidates: dict[str, str] = {}
         for name, (val, prev) in sorted(probes.items()):
             entry = boxes[name]
-            over_abs = val > FD_BOX_ABS_THRESHOLD
-            over_delta = prev is not None and val - prev > FD_BOX_DELTA_THRESHOLD
-            if not (over_abs or over_delta):
+            reasons = []
+            if val > FD_BOX_ABS_THRESHOLD:
+                reasons.append("fuse_inode")
+            if prev is not None and val - prev > FD_BOX_DELTA_THRESHOLD:
+                reasons.append("growth")
+            if not reasons:
                 continue
             last_reclaim = float(entry.get("last_reclaim") or 0)
             if now - last_reclaim >= FD_RECLAIM_COOLDOWN:
-                candidates.append(name)
+                candidates[name] = "+".join(reasons)
         if host_alarm and not candidates:
-            for name, _val_prev in sorted(probes.items()):
+            for name, (val, _prev) in sorted(probes.items()):
+                if val <= FD_HOST_FALLBACK_THRESHOLD:
+                    continue
                 entry = boxes[name]
                 last_reclaim = float(entry.get("last_reclaim") or 0)
                 if now - last_reclaim >= FD_RECLAIM_COOLDOWN:
-                    candidates.append(name)
-        for name in candidates:
+                    candidates[name] = "host-alarm"
+            if not candidates:
+                print(
+                    "cbox: host fd pressure is high but no box has significant "
+                    "fuse_inode; pressure may be unattributed or boxes are in cooldown",
+                    file=sys.stderr,
+                )
+        for name, reason in sorted(candidates.items()):
             cid = cid_for(name)
             before, after, err = reclaim_cid(cid)
             entry = boxes[name]
             if err is not None:
-                print(f"{name}: reclaim failed: {err}", file=sys.stderr)
+                print(f"{name}: reclaim failed ({reason}): {err}", file=sys.stderr)
                 failed = True
                 continue
             entry["last_reclaim"] = now
@@ -2378,14 +2460,19 @@ def reclaim_if_needed(ns: argparse.Namespace) -> int:
                 before_n = int(before)
                 after_n = int(after)
             except (TypeError, ValueError):
-                before_n = after_n = None
-            if after_n is not None:
-                entry["fuse_inode"] = after_n
-                entry["last_probe"] = now
-            print(f"{name}: reclaimed fuse_inode {before} -> {after}")
-            if before_n is not None and after_n is not None and before_n > FD_BOX_ABS_THRESHOLD and after_n >= before_n:
                 print(
-                    f"{name}: warning: reclaim did not reduce fuse_inode ({before_n} -> {after_n})",
+                    f"{name}: reclaim returned unparseable fuse_inode {before!r} -> {after!r} ({reason})",
+                    file=sys.stderr,
+                )
+                failed = True
+                continue
+            entry["fuse_inode"] = after_n
+            entry["last_probe"] = now
+            print(f"{name}: reclaimed fuse_inode {before_n} -> {after_n} ({reason})")
+            if after_n >= before_n:
+                print(
+                    f"{name}: warning: reclaim did not reduce fuse_inode "
+                    f"({before_n} -> {after_n}, reason {reason})",
                     file=sys.stderr,
                 )
                 failed = True

@@ -7,9 +7,10 @@
 
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/zsh</string>
-    <string>-lc</string>
-    <string>export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin:$HOME/.local/bin:$HOME/bin"; exec /Users/bwachter/.local/libexec/cbox/cbox reclaim --if-needed</string>
+    <string>__PYTHON__</string>
+    <string>__DEST__/cbox</string>
+    <string>reclaim</string>
+    <string>--if-needed</string>
   </array>
 
   <key>StartInterval</key>
@@ -18,10 +19,18 @@
   <key>RunAtLoad</key>
   <true/>
 
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin:__HOME__/.local/bin:__HOME__/bin</string>
+  </dict>
+
   <key>StandardOutPath</key>
-  <string>/Users/bwachter/Library/Logs/cbox-fd-watch.log</string>
+  <string>__HOME__/Library/Logs/cbox-fd-watch.log</string>
 
   <key>StandardErrorPath</key>
-  <string>/Users/bwachter/Library/Logs/cbox-fd-watch.err.log</string>
+  <string>__HOME__/Library/Logs/cbox-fd-watch.err.log</string>
 </dict>
 </plist>
