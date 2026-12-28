@@ -2211,8 +2211,6 @@ def host_fd_stats() -> dict:
     limit = min(limits) if limits else None
     file_fraction = (num_files / maxfiles) if (num_files is not None and maxfiles) else None
     vnode_fraction = (num_vnodes / maxvnodes) if (num_vnodes is not None and maxvnodes) else None
-    fractions = [f for f in (file_fraction, vnode_fraction) if f is not None]
-    fraction = max(fractions) if fractions else None
     return {
         "num_files": num_files,
         "maxfiles": maxfiles,
@@ -2221,7 +2219,9 @@ def host_fd_stats() -> dict:
         "limit": limit,
         "file_fraction": file_fraction,
         "vnode_fraction": vnode_fraction,
-        "fraction": fraction,
+        # Pressure is only the open-file table. macOS caches free vnodes up to
+        # maxvnodes normally, so an absolute vnode ratio is not an alarm.
+        "fraction": file_fraction,
     }
 
 
@@ -2390,8 +2390,8 @@ def reclaim_if_needed(ns: argparse.Namespace) -> int:
             targets = [(name, cfg) for name, cfg in all_boxes.items() if cfg.get("mounts")]
         now = time.time()
         host = host_fd_stats()
-        fraction = host.get("fraction")
-        host_alarm = fraction is not None and fraction >= FD_HOST_PRESSURE_FRACTION
+        file_fraction = host.get("file_fraction")
+        host_alarm = file_fraction is not None and file_fraction >= FD_HOST_PRESSURE_FRACTION
         state = _load_fd_state()
         state.pop("last_probe", None)
         boxes = state.setdefault("boxes", {})
