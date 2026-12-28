@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.aardsoft.cbox-fd-watch</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-lc</string>
+    <string>export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin:$HOME/.local/bin:$HOME/bin"; exec /Users/bwachter/.local/libexec/cbox/cbox reclaim --if-needed</string>
+  </array>
+
+  <key>StartInterval</key>
+  <integer>60</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/bwachter/Library/Logs/cbox-fd-watch.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/Users/bwachter/Library/Logs/cbox-fd-watch.err.log</string>
+</dict>
+</plist>

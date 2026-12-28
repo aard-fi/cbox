@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime as _dt
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -2123,9 +2124,140 @@ else
 fi
 '''
 
+FUSE_INODE_PROBE_SCRIPT = r'''
+if [ ! -r /proc/slabinfo ]; then
+  echo unreadable
+  exit 1
+fi
+awk '/^fuse_inode /{print $2; seen=1} END{if (!seen) print 0}' /proc/slabinfo
+'''
+
+FD_PROBE_TIMEOUT = 10.0
+RECLAIM_TIMEOUT = 60.0
+FD_PROBE_INTERVAL = 120.0
+FD_RECLAIM_COOLDOWN = 300.0
+FD_BOX_ABS_THRESHOLD = 5000
+FD_BOX_DELTA_THRESHOLD = 2000
+FD_HOST_PRESSURE_FRACTION = 0.5
+FD_STATE_FILE = CFG_ROOT / "fd-watch.json"
+FD_LOCK_FILE = CFG_ROOT / "fd-watch.lock"
+SYSCTL = shutil.which("sysctl") or "/usr/sbin/sysctl"
+
+
+def sysctl_int(name: str) -> int | None:
+    try:
+        p = run([SYSCTL, "-n", name], capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode != 0:
+        return None
+    lines = (p.stdout or "").strip().splitlines()
+    if not lines:
+        return None
+    try:
+        return int(lines[0].strip())
+    except ValueError:
+        return None
+
+
+def host_fd_stats() -> dict:
+    num_files = sysctl_int("kern.num_files")
+    maxfiles = sysctl_int("kern.maxfiles")
+    num_vnodes = sysctl_int("kern.num_vnodes")
+    maxvnodes = sysctl_int("kern.maxvnodes")
+    limits = [v for v in (maxfiles, maxvnodes) if v is not None and v > 0]
+    limit = min(limits) if limits else None
+    file_fraction = (num_files / maxfiles) if (num_files is not None and maxfiles) else None
+    vnode_fraction = (num_vnodes / maxvnodes) if (num_vnodes is not None and maxvnodes) else None
+    fractions = [f for f in (file_fraction, vnode_fraction) if f is not None]
+    fraction = max(fractions) if fractions else None
+    return {
+        "num_files": num_files,
+        "maxfiles": maxfiles,
+        "num_vnodes": num_vnodes,
+        "maxvnodes": maxvnodes,
+        "limit": limit,
+        "file_fraction": file_fraction,
+        "vnode_fraction": vnode_fraction,
+        "fraction": fraction,
+    }
+
+
+def probe_fuse_inode(cid: str, timeout: float = FD_PROBE_TIMEOUT) -> tuple[int | None, str | None]:
+    try:
+        p = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", FUSE_INODE_PROBE_SCRIPT],
+                capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, f"timed out after {timeout:g}s"
+    except OSError as e:
+        return None, str(e)
+    out = (p.stdout or "").strip()
+    if p.returncode != 0:
+        msg = (p.stderr or out or f"exec failed ({p.returncode})").strip()
+        return None, msg
+    parts = out.split()
+    if not parts:
+        return None, "empty probe output"
+    try:
+        return int(parts[0]), None
+    except ValueError:
+        return None, parts[0]
+
+
+def reclaim_cid(cid: str, timeout: float = RECLAIM_TIMEOUT) -> tuple[str | None, str | None, str | None]:
+    try:
+        p = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", RECLAIM_SCRIPT],
+                capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, None, f"timed out after {timeout:g}s"
+    except OSError as e:
+        return None, None, str(e)
+    out = (p.stdout or "").strip()
+    if p.returncode != 0:
+        msg = (p.stderr or out or f"exec failed ({p.returncode})").strip()
+        return None, None, msg
+    if out.startswith("ok "):
+        parts = out.split()
+        before = parts[1] if len(parts) > 1 else "?"
+        after = parts[2] if len(parts) > 2 else "?"
+        return before, after, None
+    return None, None, out or "failed"
+
+
+def _load_fd_state() -> dict:
+    try:
+        data = json.loads(FD_STATE_FILE.read_text())
+        if isinstance(data, dict):
+            if not isinstance(data.get("boxes"), dict):
+                data["boxes"] = {}
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"boxes": {}}
+
+
+def _save_fd_state(state: dict) -> None:
+    FD_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = FD_STATE_FILE.with_name(FD_STATE_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    os.replace(tmp, FD_STATE_FILE)
+
+
+def _fd_watch_lock():
+    FD_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(FD_LOCK_FILE, "a+")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    return fh
+
 
 def cmd_reclaim(ns: argparse.Namespace) -> int:
     """Release host virtiofs FDs held for guest dentry/inode caches."""
+    if getattr(ns, "if_needed", False):
+        return reclaim_if_needed(ns)
     ensure_service()
     if ns.names:
         targets = [(name, load_box(name)) for name in ns.names]
@@ -2145,25 +2277,163 @@ def cmd_reclaim(ns: argparse.Namespace) -> int:
                 print(f"{name}: skipped ({state})")
                 failed = True
             continue
-        p = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", RECLAIM_SCRIPT],
-                capture_output=True, text=True)
-        out = (p.stdout or "").strip()
-        if p.returncode != 0:
+        before, after, err = reclaim_cid(cid)
+        if err is not None:
             failed = True
-            msg = (p.stderr or out or f"exec failed ({p.returncode})").strip()
-            print(f"{name}: {msg}")
+            print(f"{name}: {err}")
             continue
         ran += 1
-        if out.startswith("ok "):
-            parts = out.split()
-            before = parts[1] if len(parts) > 1 else "?"
-            after = parts[2] if len(parts) > 2 else "?"
-            print(f"{name}: fuse_inode {before} -> {after}")
-        else:
-            failed = True
-            print(f"{name}: {out or 'failed'}")
+        print(f"{name}: fuse_inode {before} -> {after}")
     if not ns.names and ran == 0 and not failed:
         print("no running boxes with mounts")
+    return 1 if failed else 0
+
+
+def reclaim_if_needed(ns: argparse.Namespace) -> int:
+    """Periodic watcher entry point: probe cheaply, reclaim only hot boxes."""
+    lock = _fd_watch_lock()
+    if lock is None:
+        return 0
+    try:
+        states = container_states_checked()
+        if states is None:
+            print("cbox: failed to query container states", file=sys.stderr)
+            return 1
+        if ns.names:
+            targets = [(name, load_box(name)) for name in ns.names]
+        else:
+            targets = [(name, cfg) for name, cfg in load_all().items() if cfg.get("mounts")]
+        now = time.time()
+        host = host_fd_stats()
+        fraction = host.get("fraction")
+        host_alarm = fraction is not None and fraction >= FD_HOST_PRESSURE_FRACTION
+        state = _load_fd_state()
+        boxes = state.setdefault("boxes", {})
+        failed = False
+        running: list[tuple[str, str]] = []
+        for name, cfg in targets:
+            st = states.get(cid_for(name), "missing")
+            if st != "running":
+                if ns.names:
+                    print(f"{name}: skipped ({st})")
+                    failed = True
+                continue
+            running.append((name, cid_for(name)))
+        last_probe = float(state.get("last_probe") or 0)
+        need_probe = host_alarm or (now - last_probe >= FD_PROBE_INTERVAL) or any(
+            not isinstance(boxes.get(name), dict) or boxes.get(name, {}).get("fuse_inode") is None
+            for name, _cid in running
+        )
+        state["last_check"] = now
+        state["host"] = host
+        if not need_probe:
+            _save_fd_state(state)
+            return 1 if failed else 0
+        probes: dict[str, tuple[int, int | None]] = {}
+        for name, cid in running:
+            val, err = probe_fuse_inode(cid)
+            entry = boxes.get(name)
+            if not isinstance(entry, dict):
+                entry = {}
+                boxes[name] = entry
+            if err is not None:
+                entry["last_error"] = err
+                print(f"{name}: probe failed: {err}", file=sys.stderr)
+                failed = True
+                continue
+            entry["last_error"] = None
+            prev = entry.get("fuse_inode")
+            if not isinstance(prev, int):
+                prev = None
+            entry["fuse_inode"] = val
+            entry["last_probe"] = now
+            probes[name] = (val, prev)
+        state["last_probe"] = now
+        candidates: list[str] = []
+        for name, (val, prev) in sorted(probes.items()):
+            entry = boxes[name]
+            over_abs = val > FD_BOX_ABS_THRESHOLD
+            over_delta = prev is not None and val - prev > FD_BOX_DELTA_THRESHOLD
+            if not (over_abs or over_delta):
+                continue
+            last_reclaim = float(entry.get("last_reclaim") or 0)
+            if now - last_reclaim >= FD_RECLAIM_COOLDOWN:
+                candidates.append(name)
+        if host_alarm and not candidates:
+            for name, _val_prev in sorted(probes.items()):
+                entry = boxes[name]
+                last_reclaim = float(entry.get("last_reclaim") or 0)
+                if now - last_reclaim >= FD_RECLAIM_COOLDOWN:
+                    candidates.append(name)
+        for name in candidates:
+            cid = cid_for(name)
+            before, after, err = reclaim_cid(cid)
+            entry = boxes[name]
+            if err is not None:
+                print(f"{name}: reclaim failed: {err}", file=sys.stderr)
+                failed = True
+                continue
+            entry["last_reclaim"] = now
+            try:
+                before_n = int(before)
+                after_n = int(after)
+            except (TypeError, ValueError):
+                before_n = after_n = None
+            if after_n is not None:
+                entry["fuse_inode"] = after_n
+                entry["last_probe"] = now
+            print(f"{name}: reclaimed fuse_inode {before} -> {after}")
+            if before_n is not None and after_n is not None and before_n > FD_BOX_ABS_THRESHOLD and after_n >= before_n:
+                print(
+                    f"{name}: warning: reclaim did not reduce fuse_inode ({before_n} -> {after_n})",
+                    file=sys.stderr,
+                )
+                failed = True
+        _save_fd_state(state)
+        return 1 if failed else 0
+    finally:
+        lock.close()
+
+
+def cmd_fd_usage(ns: argparse.Namespace) -> int:
+    """Report host open-file pressure and per-box guest fuse_inode counts."""
+    states = container_states_checked()
+    if states is None:
+        print("cbox: failed to query container states", file=sys.stderr)
+        return 1
+    if ns.names:
+        targets = [(name, load_box(name)) for name in ns.names]
+    else:
+        targets = [(name, cfg) for name, cfg in load_all().items() if cfg.get("mounts")]
+    host = host_fd_stats()
+    result = []
+    failed = False
+    for name, _cfg in targets:
+        cid = cid_for(name)
+        st = states.get(cid, "missing")
+        entry = {"name": name, "state": st, "fuse_inode": None}
+        if st == "running":
+            val, err = probe_fuse_inode(cid)
+            if err is not None:
+                entry["error"] = err
+                failed = True
+            else:
+                entry["fuse_inode"] = val
+        else:
+            entry["error"] = st
+        result.append(entry)
+    if ns.json:
+        print(json.dumps({"host": host, "boxes": result}, indent=2, sort_keys=True))
+    else:
+        print(
+            "host: num_files={num_files} maxfiles={maxfiles} "
+            "num_vnodes={num_vnodes} maxvnodes={maxvnodes}".format(**host)
+        )
+        for entry in result:
+            if entry["fuse_inode"] is not None:
+                print(f"{entry['name']}: fuse_inode {entry['fuse_inode']} ({entry['state']})")
+            else:
+                print(f"{entry['name']}: {entry.get('error', entry['state'])} ({entry['state']})")
     return 1 if failed else 0
 
 
@@ -2666,8 +2936,13 @@ def main() -> int:
 
     p = sub.add_parser("start"); p.add_argument("name"); p.set_defaults(func=cmd_start)
     p = sub.add_parser("reclaim", help="release host virtiofs FDs held for guest file caches")
+    p.add_argument("--if-needed", action="store_true", help="only probe/reclaim boxes over the fd-watch thresholds (for periodic host watching)")
     p.add_argument("names", nargs="*", metavar="NAME", help="boxes to reclaim (default: all running boxes with mounts)")
     p.set_defaults(func=cmd_reclaim)
+    p = sub.add_parser("fd-usage", help="show host open-file pressure and per-box guest fuse_inode counts")
+    p.add_argument("--json", action="store_true", help="emit JSON")
+    p.add_argument("names", nargs="*", metavar="NAME", help="boxes to inspect (default: all configured boxes with mounts)")
+    p.set_defaults(func=cmd_fd_usage)
     p = sub.add_parser("stop")
     p.add_argument("name")
     p.add_argument("--force", action="store_true", help="kill the container immediately instead of graceful stop")

@@ -44,6 +44,12 @@ Apple's =container= uses Virtualization.framework's virtiofs for bind mounts, an
 
 =cbox reclaim [NAME ...]= does that as root in running boxes with mounts (all of them by default) and reports the guest's =fuse_inode= slab count before and after. Run it after heavy scans or builds. The write may return =EAGAIN= once nothing is left to reclaim; that is expected.
 
+=cbox fd-usage [--json] [NAME ...]= reports the host's =kern.num_files= / =kern.maxfiles= / =kern.num_vnodes= / =kern.maxvnodes= and the guest =fuse_inode= count for each running box, without reclaiming anything.
+
+=cbox reclaim --if-needed= is the one-shot policy used by a periodic host watcher. It checks the host sysctl counters cheaply, probes each running mounted box's =fuse_inode= at most every 2 minutes (or immediately when host pressure reaches half of =kern.maxfiles= or =kern.maxvnodes=), and reclaims a box when =fuse_inode= is over 5000 or grew by more than 2000 since the last probe. Per-box reclaims have a 5 minute cooldown, the probe/reclaim execs are timeout-bounded, and a lock file prevents overlapping runs. If host pressure is high but no box stands out, it falls back to reclaiming the probed boxes. It only ever calls =memory.reclaim=; it never stops, restarts, or kills a box. State lives in =~/.config/cbox/fd-watch.json= and one line is logged per reclaim; a failed reclaim or one that does not reduce =fuse_inode= exits nonzero for the host log.
+
+On the host, =support/install-cbox-fd-watch.sh= copies =cbox= to =~/.local/libexec/cbox/cbox= and installs the =com.aardsoft.cbox-fd-watch= LaunchAgent (every 60 seconds; logs in =~/Library/Logs/cbox-fd-watch{,.err}.log=). Adjust the constants near =FD_PROBE_INTERVAL= in =cbox= after measuring the host's actual =kern.num_files= / =kern.maxfiles= / =kern.maxvnodes= limits; the defaults are conservative starting points.
+
 ** TRAMP access
 
 =cbox tramp-shell BOX [CMD ...]= is a thin wrapper around the same =container exec= used by =cbox enter=, for TRAMP.  It does not print banners and replaces itself with =container exec=, so Emacs can talk directly to the box shell without an SSH hop, extra packages, keys, or port forwarding.  The box needs to be running; start it with =cbox start= first.
