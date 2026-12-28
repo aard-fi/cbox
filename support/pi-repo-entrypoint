@@ -1,0 +1,381 @@
+#!/bin/sh
+# Container entrypoint for a single-agent pi box attached to one project/repo.
+#
+# Configuration comes from box env vars (all optional):
+#   PI_AGENT_NAME     chat identity / identity repo name (default: pi)
+#   PI_STATE_DIR      persistent state on the mounted .aard volume
+#                     (default: /home/bwachter/.aard/<name>-agent)
+#   PI_WORKDIR        directory the agent starts in (default: $HOME)
+#   PI_MODEL          pi model spec passed via --model
+#                     (default: ollama/deepseek-v4.1-flash:1214-cloud)
+#   PI_TMUX_SESSION   tmux session name (default: pi)
+#   PI_DNS_RELAY_PORT host relay port for cbox-dns-proxy, e.g. 5354; when set
+#                     starts the in-box DNS stub on 127.0.0.1:53 and points
+#                     /etc/resolv.conf at it (requires `--relay PORT`)
+#
+# Layout mirrors the pi / pi-review boxes:
+#   ~/.aard/<name>-agent/   AGENTS.md memory.org models.json settings.json
+#                           sessions/ extensions/ chat-state/{tokens,cursors}/
+#   ~/.pi/agent/            symlinks into the state dir + pi install
+#   ~/agents/<name>/        identity git repo (box rootfs)
+set -u
+
+HOME=/home/bwachter
+USER=bwachter
+LOGNAME=bwachter
+PATH=/home/bwachter/.pi/agent/bin:/usr/bin:/bin:/usr/local/bin:/home/bwachter/.local/bin:/home/bwachter/bin:/home/bwachter/.aard/bin
+export HOME USER LOGNAME PATH
+
+STAMP=$(date "+[%Y-%m-%d %a %H:%M]" 2>/dev/null || date)
+
+AGENT_NAME="${PI_AGENT_NAME:-pi}"
+case "$AGENT_NAME" in
+  ""|.|..|*[!A-Za-z0-9._-]*)
+    echo "invalid PI_AGENT_NAME: $AGENT_NAME" >&2
+    exit 1
+    ;;
+esac
+AGENT=/home/bwachter/.pi/agent
+STATE="${PI_STATE_DIR:-/home/bwachter/.aard/${AGENT_NAME}-agent}"
+MAIN_STATE=/home/bwachter/.aard/pi-agent
+WORKDIR="${PI_WORKDIR:-/home/bwachter}"
+MODEL="${PI_MODEL:-ollama/deepseek-v4.1-flash:1214-cloud}"
+SESSION_NAME="${PI_TMUX_SESSION:-pi}"
+AGENTS_DIR=/home/bwachter/agents
+
+log() {
+  printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$*"
+}
+
+# Host gateway of the container's default route.  Apple's container runtime
+# picks a fresh bridge subnet after a host/runtime restart, so a hardcoded
+# gateway breaks agent-chat and the ollama relay.
+host_gateway() {
+  gw=""
+  if command -v ip >/dev/null 2>&1; then
+    gw=$(ip route 2>/dev/null | awk '/^default /{print $3; exit}')
+  fi
+  if [ -z "$gw" ] && [ -r /proc/net/route ]; then
+    g=$(awk '$2=="00000000"{print $3; exit}' /proc/net/route)
+    if [ -n "$g" ]; then
+      b0=${g%??????}; b1=${g#??}; b1=${b1%????}
+      b2=${g#????}; b2=${b2%??}; b3=${g#??????}
+      gw=$(printf '%d.%d.%d.%d' "0x$b3" "0x$b2" "0x$b1" "0x$b0")
+    fi
+  fi
+  printf '%s\n' "$gw"
+}
+HOST_GATEWAY=$(host_gateway)
+if [ -z "$HOST_GATEWAY" ]; then
+  log "ERROR: could not determine default-route gateway; refusing to start with a stale hardcoded agent-chat URL"
+  exit 1
+fi
+AGENT_CHAT_URL="http://$HOST_GATEWAY:4100"
+
+export AGENT_CHAT_URL
+export AGENT_CHAT_REPO="$AGENT_NAME"
+export AGENT_CHAT_TOKEN_DIR="$STATE/chat-state/tokens"
+export AGENT_CHAT_CURSOR_DIR="$STATE/chat-state/cursors"
+
+mkdir -p "$STATE/sessions" "$STATE/extensions" "$STATE/chat-state/tokens" "$STATE/chat-state/cursors" "$AGENTS_DIR"
+
+# Keep ~/.local/state/agent-chat pointing at the mounted token/cursor dirs
+# (AgentChat.TokenStore compatibility); env vars above work regardless.
+CHAT_STATE="$HOME/.local/state/agent-chat"
+if mkdir -p "$HOME/.local/state" 2>/dev/null && [ -w "$HOME/.local/state" ]; then
+  if [ -L "$CHAT_STATE" ]; then
+    if [ "$(readlink "$CHAT_STATE")" != "$STATE/chat-state" ]; then
+      rm -f "$CHAT_STATE"
+      ln -s "$STATE/chat-state" "$CHAT_STATE"
+    fi
+  elif [ -e "$CHAT_STATE" ]; then
+    cp -a "$CHAT_STATE/." "$STATE/chat-state/" 2>/dev/null || true
+    rm -rf "$CHAT_STATE"
+    ln -s "$STATE/chat-state" "$CHAT_STATE"
+  else
+    ln -s "$STATE/chat-state" "$CHAT_STATE"
+  fi
+else
+  log "skipping ~/.local/state/agent-chat symlink ($HOME/.local not writable); using AGENT_CHAT_TOKEN_DIR/CURSOR_DIR"
+fi
+
+# --- DNS: optional local stub on 127.0.0.1:53 forwarding over TCP through a
+# cbox relay to the host-side policy proxy (cbox-dns-proxy.py).  Must start
+# before pi install / any network use.
+PI_DNS_RELAY_PORT="${PI_DNS_RELAY_PORT:-}"
+if [ -n "$PI_DNS_RELAY_PORT" ]; then
+  DNS_STUB=/home/bwachter/.cbox/cbox-dns-stub
+  if [ ! -x "$DNS_STUB" ]; then
+    log "ERROR: PI_DNS_RELAY_PORT=$PI_DNS_RELAY_PORT but $DNS_STUB is missing"
+    exit 1
+  fi
+  if ! sudo -n true 2>/dev/null; then
+    log "ERROR: passwordless sudo unavailable; cannot bind 127.0.0.1:53 for DNS stub"
+    exit 1
+  fi
+  dns_stub_supervisor() {
+    while :; do
+      sudo -n "$DNS_STUB" \
+        --gateway "$HOST_GATEWAY" --port "$PI_DNS_RELAY_PORT" \
+        --listen 127.0.0.1 --listen-port 53 >>"$STATE/dns-stub.log" 2>&1
+      sleep 1
+    done
+  }
+  dns_stub_supervisor &
+  DNS_READY=0
+  DNS_WAIT=0
+  while [ "$DNS_WAIT" -lt 10 ]; do
+    if "$DNS_STUB" --probe --listen 127.0.0.1 --listen-port 53 >/dev/null 2>&1; then
+      DNS_READY=1
+      break
+    fi
+    DNS_WAIT=$((DNS_WAIT + 1))
+    sleep 0.2
+  done
+  if [ "$DNS_READY" -ne 1 ]; then
+    log "ERROR: DNS stub failed readiness probe; see $STATE/dns-stub.log"
+    exit 1
+  fi
+  # Replace nameserver lines in place (tee keeps the inode in case the runtime
+  # bind-mounts resolv.conf), preserving search/options.
+  RESOLV_TMP=$(mktemp /tmp/cbox-resolv.XXXXXX 2>/dev/null || echo /tmp/cbox-resolv.$$)
+  {
+    printf 'nameserver 127.0.0.1\n'
+    if [ -r /etc/resolv.conf ]; then
+      grep -Ev '^[[:space:]]*nameserver[[:space:]]' /etc/resolv.conf || true
+    fi
+  } > "$RESOLV_TMP"
+  if ! cat "$RESOLV_TMP" | sudo -n tee /etc/resolv.conf >/dev/null 2>&1; then
+    log "WARN: could not rewrite /etc/resolv.conf (pass --dns 127.0.0.1 at create)"
+  fi
+  rm -f "$RESOLV_TMP"
+  log "started DNS stub 127.0.0.1:53 -> $HOST_GATEWAY:$PI_DNS_RELAY_PORT (tcp)"
+fi
+
+# --- ensure a real in-box node/npm. cbox's --bdrun-allow node/npm wrappers
+# live in /usr/local/bin and ~/bin; ignore those when checking so a bdrun
+# wrapper cannot masquerade as a usable local toolchain.
+if ! PATH=/usr/bin:/bin:/usr/sbin:/sbin command -v node >/dev/null 2>&1 \
+   || ! PATH=/usr/bin:/bin:/usr/sbin:/sbin command -v npm >/dev/null 2>&1; then
+  log "node/npm missing in base image; installing with zypper"
+  if command -v zypper >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    sudo -n zypper --non-interactive --gpg-auto-import-keys refresh >>"$STATE/pi-install.log" 2>&1 || true
+    if sudo -n zypper --non-interactive install -y nodejs npm >>"$STATE/pi-install.log" 2>&1; then
+      log "installed node/npm"
+    else
+      log "WARN: zypper install nodejs npm failed"
+    fi
+  else
+    log "WARN: node/npm missing and zypper/sudo unavailable"
+  fi
+fi
+
+# --- pi itself: base image has no pi; install into the box rootfs on first
+# boot (needs network once).
+if [ ! -x "$AGENT/bin/pi" ]; then
+  log "pi not installed in $AGENT; running pi.dev installer"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL https://pi.dev/install.sh | sh >>"$STATE/pi-install.log" 2>&1 \
+      && log "pi installed" || log "pi installer failed, see $STATE/pi-install.log"
+  else
+    log "curl missing; cannot install pi"
+  fi
+fi
+
+# --- state files: link into the persistent state dir, seeding defaults once.
+mkdir -p "$AGENT"
+link_state_file() {
+  name=$1
+  target="$STATE/$name"
+  src="$AGENT/$name"
+  if [ -f "$src" ] && [ ! -L "$src" ]; then
+    if [ ! -e "$target" ] || [ "$src" -nt "$target" ]; then
+      cp -a "$src" "$target" 2>/dev/null || true
+    fi
+    rm -f "$src"
+  fi
+  if [ ! -e "$target" ]; then
+    : > "$target"
+  fi
+  if [ -L "$src" ]; then
+    if [ "$(readlink "$src")" != "$target" ]; then
+      rm -f "$src"
+      ln -s "$target" "$src"
+    fi
+  else
+    ln -s "$target" "$src"
+  fi
+}
+
+if [ ! -e "$STATE/models.json" ] && [ -f "$MAIN_STATE/models.json" ]; then
+  cp -a "$MAIN_STATE/models.json" "$STATE/models.json"
+fi
+if [ ! -e "$STATE/models.json" ]; then
+  cat > "$STATE/models.json" <<'JSON'
+{
+  "providers": {
+    "ollama": {
+      "baseUrl": "http://192.168.65.1:11435/v1",
+      "api": "openai-completions",
+      "apiKey": "ollama",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false
+      },
+      "models": [
+        { "id": "deepseek-v4.1-flash:1214-cloud", "name": "DeepSeek V4.1 Flash (Cloud)", "input": ["text", "image"] },
+        { "id": "glm-5.4:cloud", "name": "GLM-5.4 (Cloud Heavy)", "input": ["text", "image"] }
+      ]
+    }
+  }
+}
+JSON
+fi
+if [ ! -e "$STATE/settings.json" ]; then
+  printf '{\n  "hideThinkingBlock": true,\n  "tuiMode": "regular"\n}\n' > "$STATE/settings.json"
+fi
+if [ ! -e "$STATE/memory.org" ]; then
+  cat > "$STATE/memory.org" <<MEM
+#+title: $AGENT_NAME agent memory
+#+startup: overview
+
+* Box notes
+:PROPERTIES:
+:CREATED: $STAMP
+:END:
+
+- Single-agent project box ($AGENT_NAME); workdir $WORKDIR.
+- Persistent state lives on the mounted .aard volume.
+MEM
+fi
+if [ ! -e "$STATE/AGENTS.md" ]; then
+  cat > "$STATE/AGENTS.md" <<MEM
+# $AGENT_NAME agent instructions
+
+You are the $AGENT_NAME pi agent in a dedicated cbox box. Your project lives at
+$WORKDIR (read-write). Chat messages arrive via the agent-chat extension; reply
+in the same room with \`chat_send\`.
+
+- Use the mounted project directory for code; commit/push only when asked.
+- Host commands allowed through bdrun are wrappers in /usr/local/bin (git, gh,
+  npm, node, ml-playground-service); long-lived servers are host-managed, not
+  started through bdrun.
+- Keep durable notes in memory.org and project notes in the repo as needed.
+MEM
+fi
+
+link_state_file models.json
+# Keep the provider endpoint on the current container gateway.
+if [ -n "$HOST_GATEWAY" ] && [ -f "$STATE/models.json" ]; then
+  sed -i -E "s#(https?://)[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(:11435/v1)#\1$HOST_GATEWAY\2#g" "$STATE/models.json" 2>/dev/null || true
+fi
+link_state_file settings.json
+link_state_file AGENTS.md
+link_state_file memory.org
+
+if [ -d "$AGENT/sessions" ] && [ ! -L "$AGENT/sessions" ]; then
+  cp -a "$AGENT/sessions/." "$STATE/sessions/" 2>/dev/null || true
+  rm -rf "$AGENT/sessions"
+fi
+if [ -L "$AGENT/sessions" ]; then
+  if [ "$(readlink "$AGENT/sessions")" != "$STATE/sessions" ]; then
+    rm -f "$AGENT/sessions"
+    ln -s "$STATE/sessions" "$AGENT/sessions"
+  fi
+else
+  rm -f "$AGENT/sessions" 2>/dev/null || true
+  ln -s "$STATE/sessions" "$AGENT/sessions"
+fi
+
+CHAT_EXT=/home/bwachter/.cbox/pi-review-chat.js
+if [ -f "$CHAT_EXT" ]; then
+  cp -f "$CHAT_EXT" "$STATE/extensions/agent-chat.js"
+else
+  log "ERROR: $CHAT_EXT missing (mount ~/.local/libexec/cbox ro at /home/bwachter/.cbox)"
+  exit 1
+fi
+if [ -d "$AGENT/extensions" ] && [ ! -L "$AGENT/extensions" ]; then
+  cp -a "$AGENT/extensions/." "$STATE/extensions/" 2>/dev/null || true
+  rm -rf "$AGENT/extensions"
+fi
+ln -sfn "$STATE/extensions" "$AGENT/extensions"
+
+# --- identity repo (box-local git repo)
+AGENT_DIR="$AGENTS_DIR/$AGENT_NAME"
+if [ ! -d "$AGENT_DIR/.git" ]; then
+  mkdir -p "$AGENT_DIR/notes"
+  git -C "$AGENT_DIR" init -q -b main 2>/dev/null || git -C "$AGENT_DIR" init -q
+  git -C "$AGENT_DIR" config user.name "$AGENT_NAME"
+  git -C "$AGENT_DIR" config user.email "$AGENT_NAME@cbox.local"
+  cat > "$AGENT_DIR/identity.org" <<MEM
+#+title: $AGENT_NAME identity
+
+* Identity
+:PROPERTIES:
+:CREATED: $STAMP
+:END:
+
+- Name: $AGENT_NAME
+- Chat id: agent:$AGENT_NAME
+- Role: project agent ($WORKDIR)
+- Box: ${CBOX_BOX:-$AGENT_NAME}
+MEM
+  cat > "$AGENT_DIR/AGENTS.md" <<MEM
+# $AGENT_NAME identity repo
+
+This git repo is your identity and scratch space (identity.org, notes/). It is
+box-local: no remote, do not push.
+
+- Chat messages arrive via the agent-chat extension.
+- \`chat_rename\` updates identity.org and the chat server display name.
+- Scratch notes go under notes/; commit locally when useful.
+MEM
+  printf 'notes/\n*.tmp\n' > "$AGENT_DIR/.gitignore"
+  git -C "$AGENT_DIR" add -A >/dev/null 2>&1
+  git -C "$AGENT_DIR" commit -q -m "identity: bootstrap $AGENT_NAME" >/dev/null 2>&1 || true
+  log "bootstrapped identity repo $AGENT_DIR"
+fi
+
+# --- tmux UTF-8 + dotfiles config, same dance as the pi box entrypoint
+export TMUX_TMPDIR=/tmp
+export LANG="${LANG:-C.UTF-8}"
+export LC_CTYPE="${LC_CTYPE:-C.UTF-8}"
+if [ -d "$HOME/.aard/config/tmux" ]; then
+  mkdir -p "$HOME/.config"
+  if [ ! -e "$HOME/.config/tmux" ] || [ -L "$HOME/.config/tmux" ]; then
+    ln -sfn "$HOME/.aard/config/tmux" "$HOME/.config/tmux"
+  fi
+fi
+
+if [ ! -d "$WORKDIR" ]; then
+  log "workdir $WORKDIR missing; falling back to $HOME"
+  WORKDIR="$HOME"
+fi
+cd "$WORKDIR" || exit 1
+
+if ! tmux has-session -t bootstrap-probe >/dev/null 2>&1; then
+  rm -f "/tmp/tmux-$(id -u)/default"
+fi
+
+SESSION=$(ls -t "$STATE/sessions"/*/*.jsonl 2>/dev/null | head -n 1 || true)
+if ! tmux has-session -t "$SESSION_NAME" >/dev/null 2>&1; then
+  if [ -x "$AGENT/bin/pi" ]; then
+    if [ -n "$SESSION" ]; then
+      tmux new-session -d -s "$SESSION_NAME" -n pi -c "$WORKDIR" \
+        "/bin/bash -lc 'cd $WORKDIR && PATH=/usr/bin:/bin:/usr/local/bin:\$PATH exec $AGENT/bin/pi --model $MODEL --name $AGENT_NAME --session $SESSION'"
+    else
+      tmux new-session -d -s "$SESSION_NAME" -n pi -c "$WORKDIR" \
+        "/bin/bash -lc 'cd $WORKDIR && PATH=/usr/bin:/bin:/usr/local/bin:\$PATH exec $AGENT/bin/pi --model $MODEL --name $AGENT_NAME'"
+    fi
+    log "started pi agent $AGENT_NAME in tmux session $SESSION_NAME ($WORKDIR)"
+  else
+    log "cannot start pi agent $AGENT_NAME: $AGENT/bin/pi missing"
+  fi
+fi
+
+# Stay alive as PID 1 and reap orphaned children.
+trap 'exit 0' TERM INT
+while :; do
+  sleep 3600 &
+  wait $! || :
+done
