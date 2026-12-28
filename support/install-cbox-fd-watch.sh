@@ -84,7 +84,7 @@ fi
 
 SRC="${CBOX_SRC:-$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)}"
 DEST="$HOME/.local/libexec/cbox"
-PLIST="$HOME/Library/LaunchAgents/com.aardsoft.cbox-fd-watch.plist"
+PLIST="$HOME/Library/LaunchAgents/fi.aardsoft.cbox-fd-watch.plist"
 if [ ! -f "$SRC/cbox" ]; then
   echo "cbox fd-watch: missing $SRC/cbox" >&2
   exit 1
@@ -182,7 +182,7 @@ env_path = (
     f"{home}/.local/bin:{home}/bin"
 )
 data = {
-    "Label": "com.aardsoft.cbox-fd-watch",
+    "Label": "fi.aardsoft.cbox-fd-watch",
     "ProgramArguments": [python, f"{dest}/cbox", "reclaim", "--if-needed"],
     "StartInterval": 60,
     "RunAtLoad": True,
@@ -213,7 +213,10 @@ finally:
             pass
 PY
 install -m 755 "$SRC/cbox" "$DEST/cbox"
+# Migrate from the pre-rename reverse-DNS label if present.
 /bin/launchctl bootout "gui/$(/usr/bin/id -u)/com.aardsoft.cbox-fd-watch" 2>/dev/null || true
+rm -f "$HOME/Library/LaunchAgents/com.aardsoft.cbox-fd-watch.plist"
+/bin/launchctl bootout "gui/$(/usr/bin/id -u)/fi.aardsoft.cbox-fd-watch" 2>/dev/null || true
 /bin/launchctl bootstrap "gui/$(/usr/bin/id -u)" "$PLIST"
-/bin/launchctl print "gui/$(/usr/bin/id -u)/com.aardsoft.cbox-fd-watch" >/dev/null
-echo "installed cbox FD watchdog in $DEST and bootstrapped com.aardsoft.cbox-fd-watch"
+/bin/launchctl print "gui/$(/usr/bin/id -u)/fi.aardsoft.cbox-fd-watch" >/dev/null
+echo "installed cbox FD watchdog in $DEST and bootstrapped fi.aardsoft.cbox-fd-watch"
