@@ -1,47 +1,99 @@
 #!/bin/sh
 # Host-side installer for the cbox virtiofs FD watchdog. Run on goodmold, not
-# in a box, from a checkout/copy that is not mounted into any box:
-#   cp -R ~/git/aard/cbox /tmp/cbox-install
-#   /tmp/cbox-install/support/install-cbox-fd-watch.sh
+# in a box, from a host-only trusted checkout/artifact that is not mounted into
+# any box (copying to /tmp does not cleanse provenance: if a box can write the
+# source, it can tamper with cbox or this installer before the host copies it):
+#   # fetch/copy a reviewed artifact on the host, not from a box-writable mount
+#   CBOX_SRC=/tmp/cbox-install /tmp/cbox-install/support/install-cbox-fd-watch.sh
 # The installer refuses to run when its source tree or the destination overlaps
 # any configured box mount, then installs cbox and the LaunchAgent.
 set -eu
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-PYTHON="${CBOX_PYTHON:-$(command -v python3 || true)}"
+SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
+
+# Do not trust the inherited PATH for host tools or the interpreter.
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
-if [ -z "$PYTHON" ]; then
-  for p in \
+TRUSTED_ROOTS="/opt/homebrew/ /usr/local/ /usr/ /bin/ /sbin/ /etc/profiles/per-user/ /nix/ /run/current-system/ /opt/local/"
+
+resolve_file() {
+  p=$1
+  case $p in /*) ;; *) return 1 ;; esac
+  i=0
+  while [ -L "$p" ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 40 ]; then return 1; fi
+    link=$(/usr/bin/readlink "$p") || return 1
+    case $link in
+      /*) p=$link ;;
+      *) p="$(dirname "$p")/$link" ;;
+    esac
+  done
+  [ -f "$p" ] && [ -x "$p" ] || return 1
+  dir=$(CDPATH= cd -P "$(dirname "$p")" 2>/dev/null && pwd) || return 1
+  printf '%s/%s\n' "${dir%/}" "$(basename "$p")"
+}
+
+trusted_python() {
+  candidate=$1
+  [ -n "$candidate" ] || return 1
+  resolved=$(resolve_file "$candidate") || return 1
+  for root in $TRUSTED_ROOTS; do
+    case $resolved in
+      "$root"*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+PYTHON=""
+if [ "${CBOX_PYTHON:-}" ]; then
+  case $CBOX_PYTHON in
+    /*) ;;
+    *)
+      echo "cbox fd-watch: CBOX_PYTHON must be an absolute path" >&2
+      exit 1
+      ;;
+  esac
+  if ! trusted_python "$CBOX_PYTHON"; then
+    echo "cbox fd-watch: CBOX_PYTHON must resolve to an executable under a trusted root" >&2
+    exit 1
+  fi
+  PYTHON=$(resolve_file "$CBOX_PYTHON")
+else
+  USER_NAME=$(/usr/bin/id -un)
+  for candidate in \
     /opt/homebrew/bin/python3 \
     /usr/local/bin/python3 \
     /usr/bin/python3 \
-    "/etc/profiles/per-user/$(/usr/bin/id -un)/bin/python3" \
-    "$HOME/.local/bin/python3" \
-    "$HOME/bin/python3" \
-    /nix/var/nix/profiles/default/bin/python3
+    "/etc/profiles/per-user/$USER_NAME/bin/python3" \
+    /nix/var/nix/profiles/default/bin/python3 \
+    /run/current-system/sw/bin/python3 \
+    /opt/local/bin/python3
   do
-    if [ -x "$p" ]; then PYTHON="$p"; break; fi
+    if trusted_python "$candidate"; then
+      PYTHON=$candidate
+      break
+    fi
   done
 fi
-if [ -z "$PYTHON" ] || [ ! -x "$PYTHON" ]; then
-  echo "cbox fd-watch: python3 not found (set CBOX_PYTHON)" >&2
+if [ -z "$PYTHON" ]; then
+  echo "cbox fd-watch: no trusted python3 found (install one under /opt/homebrew, /usr/local, /usr, nix, or set CBOX_PYTHON to an absolute trusted path)" >&2
   exit 1
 fi
-SRC="${CBOX_SRC:-$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)}"
+
+SRC="${CBOX_SRC:-$(CDPATH= cd "$SCRIPT_DIR/.." && pwd)}"
 SUPPORT="$SRC/support"
 DEST="$HOME/.local/libexec/cbox"
 PLIST="$HOME/Library/LaunchAgents/com.aardsoft.cbox-fd-watch.plist"
-TEMPLATE="$SUPPORT/com.aardsoft.cbox-fd-watch.plist"
-for f in "$SRC/cbox" "$TEMPLATE"; do
-  if [ ! -f "$f" ]; then
-    echo "cbox fd-watch: missing $f" >&2
-    exit 1
-  fi
-done
+if [ ! -f "$SRC/cbox" ]; then
+  echo "cbox fd-watch: missing $SRC/cbox" >&2
+  exit 1
+fi
 
 "$PYTHON" - "$HOME" "$SRC" "$SCRIPT_DIR" "$DEST" \
   "$HOME/.config/cbox" "$HOME/Library/LaunchAgents" <<'PY'
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -51,10 +103,22 @@ script_dir = Path(sys.argv[3]).resolve()
 dest = Path(sys.argv[4]).resolve()
 protected = [dest] + [Path(x).resolve() for x in sys.argv[5:]]
 
+cfg_env = os.environ.get("CBOX_CONFIG_DIR")
+if cfg_env:
+    cfg_root = Path(cfg_env).expanduser().resolve()
+else:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    cfg_root = (Path(xdg).expanduser() if xdg else home / ".config") / "cbox"
+cfg_root = cfg_root.resolve()
+if cfg_root not in protected:
+    protected.append(cfg_root)
+
+
 def near(a: Path, b: Path) -> bool:
     return a == b or a in b.parents or b in a.parents
 
-boxes_dir = home / ".config" / "cbox" / "boxes"
+
+boxes_dir = cfg_root / "boxes"
 if boxes_dir.is_dir():
     for path in sorted(boxes_dir.glob("*.json")):
         try:
@@ -84,24 +148,44 @@ if boxes_dir.is_dir():
 PY
 
 mkdir -p "$DEST" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
-"$PYTHON" - "$TEMPLATE" "$PLIST" "$PYTHON" "$DEST" "$HOME" <<'PY'
+"$PYTHON" - "$PLIST" "$PYTHON" "$DEST" "$HOME" <<'PY'
+import os
 import plistlib
 import sys
+import tempfile
+from pathlib import Path
 
-template, plist_path, python, dest, home = sys.argv[1:6]
-text = open(template, encoding="utf-8").read()
-for key, value in {
-    "__PYTHON__": python,
-    "__DEST__": dest,
-    "__HOME__": home,
-}.items():
-    text = text.replace(key, value)
+plist_path, python, dest, home = sys.argv[1:5]
+env_path = (
+    "/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin:"
+    f"{home}/.local/bin:{home}/bin"
+)
+data = {
+    "Label": "com.aardsoft.cbox-fd-watch",
+    "ProgramArguments": [python, f"{dest}/cbox", "reclaim", "--if-needed"],
+    "StartInterval": 60,
+    "RunAtLoad": True,
+    "EnvironmentVariables": {"HOME": home, "PATH": env_path},
+    "StandardOutPath": f"{home}/Library/Logs/cbox-fd-watch.log",
+    "StandardErrorPath": f"{home}/Library/Logs/cbox-fd-watch.err.log",
+}
+parent = Path(plist_path).parent
+tmp = None
 try:
-    data = plistlib.loads(text.encode("utf-8"))
-except Exception as exc:
-    sys.exit(f"cbox fd-watch: invalid plist template: {exc}")
-with open(plist_path, "wb") as fh:
-    plistlib.dump(data, fh)
+    with tempfile.NamedTemporaryFile(
+        dir=parent, prefix=".cbox-fd-watch.", suffix=".plist.tmp", delete=False
+    ) as fh:
+        tmp = fh.name
+        plistlib.dump(data, fh)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, plist_path)
+    tmp = None
+finally:
+    if tmp is not None:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 PY
 install -m 755 "$SRC/cbox" "$DEST/cbox"
 /bin/launchctl bootout "gui/$(/usr/bin/id -u)/com.aardsoft.cbox-fd-watch" 2>/dev/null || true

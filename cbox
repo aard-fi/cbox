@@ -265,6 +265,14 @@ HOST_PROTECTED = [
 ]
 
 
+def check_protected_host_path(raw: str) -> None:
+    p = Path(raw).expanduser().resolve()
+    for s in HOST_PROTECTED:
+        s = s.resolve()
+        if _near(p, s):
+            die(f"refusing to mount protected host path or its container: {p} (conflicts with {s})")
+
+
 def check_mount_source(raw: str, allow_home: bool = False) -> Path:
     p = Path(raw).expanduser().resolve()
     if not p.exists():
@@ -272,10 +280,7 @@ def check_mount_source(raw: str, allow_home: bool = False) -> Path:
     home = Path.home().resolve()
     if p == Path("/"):
         die("refusing to mount / (be explicit)")
-    for s in HOST_PROTECTED:
-        s = s.resolve()
-        if _near(p, s):
-            die(f"refusing to mount protected host path or its container: {p} (conflicts with {s})")
+    check_protected_host_path(str(p))
     if not allow_home:
         if p == home or p in home.parents:
             die(f"refusing to mount home or an ancestor of home: {p} (use --allow-home to override)")
@@ -344,6 +349,9 @@ def validate_mounts(mounts: list[dict]) -> None:
     seen: dict[str, str] = {}
     out: list[dict] = []
     for m in mounts:
+        src = m.get("from") if isinstance(m, dict) else None
+        if isinstance(src, str):
+            check_protected_host_path(src)
         if m["to"] in seen:
             if seen[m["to"]] != m["mode"]:
                 die(f"conflicting mount modes for {m['to']}")
@@ -1430,6 +1438,7 @@ def ensure_relays(cfg: dict) -> None:
 
 
 def ensure_running(cfg: dict) -> None:
+    validate_box_config(cfg)
     cid = cid_for(cfg["name"])
     states = container_states()
     st = states.get(cid)
@@ -2254,6 +2263,17 @@ def _load_fd_state() -> dict:
     return {"boxes": {}}
 
 
+def _fd_float(entry: dict, key: str) -> float:
+    try:
+        val = float(entry.get(key) or 0)
+        if not math.isfinite(val) or val < 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        entry[key] = 0.0
+        return 0.0
+    return val
+
+
 def _save_fd_state(state: dict) -> None:
     FD_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = FD_STATE_FILE.with_name(FD_STATE_FILE.name + ".tmp")
@@ -2382,11 +2402,8 @@ def reclaim_if_needed(ns: argparse.Namespace) -> int:
             if not isinstance(entry, dict):
                 entry = {}
                 boxes[name] = entry
-            last = entry.get("last_probe")
-            try:
-                last_probe = float(last) if last is not None else 0.0
-            except (TypeError, ValueError):
-                last_probe = 0.0
+            last_probe = _fd_float(entry, "last_probe")
+            _fd_float(entry, "last_reclaim")
             due = now - last_probe >= FD_PROBE_INTERVAL
             # A box whose last probe errored waits out the interval even during
             # a host alarm so one wedged box cannot force every box to re-probe.
@@ -2395,6 +2412,12 @@ def reclaim_if_needed(ns: argparse.Namespace) -> int:
             if due:
                 probe_names.append(name)
         if not probe_names:
+            if host_alarm:
+                print(
+                    "cbox: host fd pressure is high but no boxes were probed this tick "
+                    "(failed-probe backoff or no running mounted boxes)",
+                    file=sys.stderr,
+                )
             _save_fd_state(state)
             return 1 if failed else 0
         probes: dict[str, tuple[int, int | None]] = {}
@@ -2430,7 +2453,7 @@ def reclaim_if_needed(ns: argparse.Namespace) -> int:
                 reasons.append("growth")
             if not reasons:
                 continue
-            last_reclaim = float(entry.get("last_reclaim") or 0)
+            last_reclaim = _fd_float(entry, "last_reclaim")
             if now - last_reclaim >= FD_RECLAIM_COOLDOWN:
                 candidates[name] = "+".join(reasons)
         if host_alarm and not candidates:
@@ -2438,7 +2461,7 @@ def reclaim_if_needed(ns: argparse.Namespace) -> int:
                 if val <= FD_HOST_FALLBACK_THRESHOLD:
                     continue
                 entry = boxes[name]
-                last_reclaim = float(entry.get("last_reclaim") or 0)
+                last_reclaim = _fd_float(entry, "last_reclaim")
                 if now - last_reclaim >= FD_RECLAIM_COOLDOWN:
                     candidates[name] = "host-alarm"
             if not candidates:
