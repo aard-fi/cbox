@@ -38,6 +38,12 @@ Default target path for a mount is the same absolute path as on the host, so pat
 
 =cbox stop= waits up to 15 seconds for a graceful stop; =--force= skips straight to =container kill= with a 5 second timeout. If even that times out, the VM is wedged and its =com.apple.Virtualization.VirtualMachine= host process needs to be SIGKILLed manually.
 
+** Virtiofs file descriptor pressure
+
+Apple's =container= uses Virtualization.framework's virtiofs for bind mounts, and the host VM process keeps one file descriptor per guest dentry/inode it has not forgotten ([[https://github.com/apple/container/issues/1097][apple/container#1097]]). Recursive scans (=find=, =rg=, builds) across a large mounted tree inflate the host's =kern.maxfiles= / =kern.maxvnodes= usage and can crash host apps or panic the machine. =/proc/sys/vm/drop_caches= is read-only inside the box, but writing to the guest cgroup's =memory.reclaim= runs the same shrinkers and releases the FUSE inodes.
+
+=cbox reclaim [NAME ...]= does that as root in running boxes with mounts (all of them by default) and reports the guest's =fuse_inode= slab count before and after. Run it after heavy scans or builds. The write may return =EAGAIN= once nothing is left to reclaim; that is expected.
+
 ** TRAMP access
 
 =cbox tramp-shell BOX [CMD ...]= is a thin wrapper around the same =container exec= used by =cbox enter=, for TRAMP.  It does not print banners and replaces itself with =container exec=, so Emacs can talk directly to the box shell without an SSH hop, extra packages, keys, or port forwarding.  The box needs to be running; start it with =cbox start= first.

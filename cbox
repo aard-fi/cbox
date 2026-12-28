@@ -189,15 +189,29 @@ def container_list_json() -> list[dict]:
         return []
 
 
-def container_states() -> dict[str, str]:
+def container_states_checked() -> dict[str, str] | None:
+    """Return container states, or None if the runtime list query failed."""
+    p = run([CONTAINER, "list", "--all", "--format", "json"], capture_output=True, text=True)
+    if p.returncode != 0:
+        return None
+    try:
+        data = json.loads(p.stdout or "[]")
+    except Exception:
+        return None
+    if not isinstance(data, list):
+        return None
     states = {}
-    for item in container_list_json():
+    for item in data:
         ident = item.get("id") or item.get("ID") or item.get("name") or ""
         status = item.get("status") or item.get("state") or item.get("STATE") or ""
         if isinstance(status, dict):
             status = status.get("state", "")
         states[str(ident)] = str(status).lower()
     return states
+
+
+def container_states() -> dict[str, str]:
+    return container_states_checked() or {}
 
 
 def image_exists(ref: str) -> bool | None:
@@ -2091,10 +2105,22 @@ if [ ! -w /sys/fs/cgroup/memory.reclaim ]; then
   echo readonly
   exit 0
 fi
+limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || true)
+case "$limit" in
+  ''|max|*[!0-9]*) reclaim_bytes=1073741824 ;;
+  *) reclaim_bytes=$limit ;;
+esac
 before=$(awk '/^fuse_inode /{print $2}' /proc/slabinfo 2>/dev/null || true)
-echo 1G > /sys/fs/cgroup/memory.reclaim 2>/dev/null || true
+out=$( { echo "$reclaim_bytes" > /sys/fs/cgroup/memory.reclaim; } 2>&1 )
+rc=$?
 after=$(awk '/^fuse_inode /{print $2}' /proc/slabinfo 2>/dev/null || true)
-printf 'ok %s %s\n' "${before:-?}" "${after:-?}"
+if [ "$rc" -eq 0 ]; then
+  printf 'ok %s %s\n' "${before:-?}" "${after:-?}"
+elif printf '%s' "$out" | grep -qi 'Resource temporarily unavailable'; then
+  printf 'ok %s %s\n' "${before:-?}" "${after:-?}"
+else
+  printf 'error rc=%s %s before=%s after=%s\n' "$rc" "$out" "${before:-?}" "${after:-?}"
+fi
 '''
 
 
@@ -2105,7 +2131,10 @@ def cmd_reclaim(ns: argparse.Namespace) -> int:
         targets = [(name, load_box(name)) for name in ns.names]
     else:
         targets = [(name, cfg) for name, cfg in load_all().items() if cfg.get("mounts")]
-    states = container_states()
+    states = container_states_checked()
+    if states is None:
+        print("cbox: failed to query container states", file=sys.stderr)
+        return 1
     failed = False
     ran = 0
     for name, cfg in targets:
@@ -2114,6 +2143,7 @@ def cmd_reclaim(ns: argparse.Namespace) -> int:
         if state != "running":
             if ns.names:
                 print(f"{name}: skipped ({state})")
+                failed = True
             continue
         p = run([CONTAINER, "exec", "-u", "root", cid, "sh", "-c", RECLAIM_SCRIPT],
                 capture_output=True, text=True)
@@ -2130,8 +2160,9 @@ def cmd_reclaim(ns: argparse.Namespace) -> int:
             after = parts[2] if len(parts) > 2 else "?"
             print(f"{name}: fuse_inode {before} -> {after}")
         else:
+            failed = True
             print(f"{name}: {out or 'failed'}")
-    if not ns.names and ran == 0:
+    if not ns.names and ran == 0 and not failed:
         print("no running boxes with mounts")
     return 1 if failed else 0
 
