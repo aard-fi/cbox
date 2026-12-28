@@ -2091,7 +2091,7 @@ def cmd_start(ns: argparse.Namespace) -> int:
 
 # Virtualization.framework's virtiofs device keeps a host file descriptor for
 # every guest dentry/inode on a bind mount until the guest forgets it.  A find
-# or build over a large share fills the host's vnode table (apple/container#1097).
+# or build over a large share fills the host's vnode table (https://github.com/apple/container/issues/1097).
 # /proc/sys/vm/drop_caches is read-only in containers, but a cgroup v2
 # memory.reclaim write runs the guest shrinkers and evicts the unused FUSE
 # inodes, releasing the host FDs.  The write can return EAGAIN after it has
