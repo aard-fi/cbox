@@ -255,14 +255,28 @@ SENSITIVE = [
     Path.home() / ".bdrun",
 ]
 
-# Host-executed runtime artifacts and LaunchAgents are never safe to expose to
-# a box: a rw mount here lets the guest replace a command the host will run.
+# Host-executed runtime artifacts, LaunchAgents, and host tool directories
+# are never safe to expose to a box: a rw mount here lets the guest replace a
+# command the host will run (or the interpreter/binary used by host helpers).
+HOST_TOOL_ROOTS = [
+    Path("/opt/homebrew"),
+    Path("/usr/local"),
+    Path("/opt/local"),
+    Path("/usr"),
+    Path("/bin"),
+    Path("/sbin"),
+    Path("/nix"),
+    Path("/run/current-system"),
+    Path("/etc/profiles/per-user"),
+    Path.home() / ".local/bin",
+    Path.home() / "bin",
+]
 HOST_PROTECTED = [
     Path.home() / ".local/libexec/cbox",
     Path.home() / ".config/cbox",
     CFG_ROOT,
     Path.home() / "Library/LaunchAgents",
-]
+] + HOST_TOOL_ROOTS
 
 
 def check_protected_host_path(raw: str) -> None:

@@ -5,14 +5,15 @@
 # source, it can tamper with cbox or this installer before the host copies it):
 #   # fetch/copy a reviewed artifact on the host, not from a box-writable mount
 #   CBOX_SRC=/tmp/cbox-install /tmp/cbox-install/support/install-cbox-fd-watch.sh
-# The installer refuses to run when its source tree or the destination overlaps
-# any configured box mount, then installs cbox and the LaunchAgent.
+# The installer refuses to run when its source tree, the destination, the
+# interpreter, or host tool directories overlap any configured box mount, then
+# installs cbox and the LaunchAgent.
 set -eu
-SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
 
 # Do not trust the inherited PATH for host tools or the interpreter.
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
+SCRIPT_DIR=$(CDPATH= cd -- "$(/usr/bin/dirname "$0")" && pwd)
 TRUSTED_ROOTS="/opt/homebrew/ /usr/local/ /usr/ /bin/ /sbin/ /etc/profiles/per-user/ /nix/ /run/current-system/ /opt/local/"
 
 resolve_file() {
@@ -25,12 +26,12 @@ resolve_file() {
     link=$(/usr/bin/readlink "$p") || return 1
     case $link in
       /*) p=$link ;;
-      *) p="$(dirname "$p")/$link" ;;
+      *) p="$(/usr/bin/dirname "$p")/$link" ;;
     esac
   done
   [ -f "$p" ] && [ -x "$p" ] || return 1
-  dir=$(CDPATH= cd -P "$(dirname "$p")" 2>/dev/null && pwd) || return 1
-  printf '%s/%s\n' "${dir%/}" "$(basename "$p")"
+  dir=$(CDPATH= cd -P "$(/usr/bin/dirname "$p")" 2>/dev/null && pwd) || return 1
+  printf '%s/%s\n' "${dir%/}" "$(/usr/bin/basename "$p")"
 }
 
 trusted_python() {
@@ -71,7 +72,7 @@ else
     /opt/local/bin/python3
   do
     if trusted_python "$candidate"; then
-      PYTHON=$candidate
+      PYTHON=$(resolve_file "$candidate")
       break
     fi
   done
@@ -81,8 +82,7 @@ if [ -z "$PYTHON" ]; then
   exit 1
 fi
 
-SRC="${CBOX_SRC:-$(CDPATH= cd "$SCRIPT_DIR/.." && pwd)}"
-SUPPORT="$SRC/support"
+SRC="${CBOX_SRC:-$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)}"
 DEST="$HOME/.local/libexec/cbox"
 PLIST="$HOME/Library/LaunchAgents/com.aardsoft.cbox-fd-watch.plist"
 if [ ! -f "$SRC/cbox" ]; then
@@ -90,8 +90,8 @@ if [ ! -f "$SRC/cbox" ]; then
   exit 1
 fi
 
-"$PYTHON" - "$HOME" "$SRC" "$SCRIPT_DIR" "$DEST" \
-  "$HOME/.config/cbox" "$HOME/Library/LaunchAgents" <<'PY'
+CFG_ROOT=$("$PYTHON" - "$HOME" "$SRC" "$SCRIPT_DIR" "$DEST" \
+  "$HOME/.config/cbox" "$HOME/Library/LaunchAgents" "$PYTHON" <<'PY'
 import json
 import os
 import sys
@@ -101,17 +101,35 @@ home = Path(sys.argv[1]).resolve()
 src = Path(sys.argv[2]).resolve()
 script_dir = Path(sys.argv[3]).resolve()
 dest = Path(sys.argv[4]).resolve()
-protected = [dest] + [Path(x).resolve() for x in sys.argv[5:]]
+default_cfg = Path(sys.argv[5]).resolve()
+launch_agents = Path(sys.argv[6]).resolve()
+python_path = Path(sys.argv[7]).resolve()
+protected = [dest, launch_agents, python_path]
 
 cfg_env = os.environ.get("CBOX_CONFIG_DIR")
 if cfg_env:
     cfg_root = Path(cfg_env).expanduser().resolve()
 else:
     xdg = os.environ.get("XDG_CONFIG_HOME")
-    cfg_root = (Path(xdg).expanduser() if xdg else home / ".config") / "cbox"
+    cfg_root = (Path(xdg).expanduser() if xdg else default_cfg.parent) / "cbox"
 cfg_root = cfg_root.resolve()
 if cfg_root not in protected:
     protected.append(cfg_root)
+
+tool_roots = [
+    "/opt/homebrew", "/usr/local", "/opt/local", "/usr", "/bin", "/sbin",
+    "/nix", "/run/current-system", "/etc/profiles/per-user",
+    str(home / ".local/bin"), str(home / "bin"),
+]
+for root in tool_roots:
+    p = Path(root).resolve()
+    if p not in protected:
+        protected.append(p)
+for container in (home / ".local/bin/container", home / "bin/container"):
+    if container.exists():
+        p = container.resolve()
+        if p not in protected:
+            protected.append(p)
 
 
 def near(a: Path, b: Path) -> bool:
@@ -145,17 +163,19 @@ if boxes_dir.is_dir():
                         f"cbox fd-watch: refusing to install: box {name} "
                         f"mounts protected host path {mp} (overlaps {target})"
                     )
+print(cfg_root)
 PY
+)
 
 mkdir -p "$DEST" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
-"$PYTHON" - "$PLIST" "$PYTHON" "$DEST" "$HOME" <<'PY'
+"$PYTHON" - "$PLIST" "$PYTHON" "$DEST" "$HOME" "$CFG_ROOT" <<'PY'
 import os
 import plistlib
 import sys
 import tempfile
 from pathlib import Path
 
-plist_path, python, dest, home = sys.argv[1:5]
+plist_path, python, dest, home, cfg_root = sys.argv[1:6]
 env_path = (
     "/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin:"
     f"{home}/.local/bin:{home}/bin"
@@ -165,7 +185,11 @@ data = {
     "ProgramArguments": [python, f"{dest}/cbox", "reclaim", "--if-needed"],
     "StartInterval": 60,
     "RunAtLoad": True,
-    "EnvironmentVariables": {"HOME": home, "PATH": env_path},
+    "EnvironmentVariables": {
+        "HOME": home,
+        "PATH": env_path,
+        "CBOX_CONFIG_DIR": cfg_root,
+    },
     "StandardOutPath": f"{home}/Library/Logs/cbox-fd-watch.log",
     "StandardErrorPath": f"{home}/Library/Logs/cbox-fd-watch.err.log",
 }
