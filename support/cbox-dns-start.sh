@@ -33,10 +33,18 @@ if ! command -v sudo >/dev/null 2>&1; then
   log "ERROR: sudo missing; cannot bind 127.0.0.1:53 for DNS stub" >&2
   exit 1
 fi
-if ! sudo -n true 2>/dev/null; then
-  log "ERROR: passwordless sudo unavailable; cannot bind 127.0.0.1:53 for DNS stub" >&2
-  exit 1
-fi
+# cbox writes /etc/sudoers.d/90-<user> in setup_user after container start, so
+# a fresh box's entrypoint can briefly race it.  Wait (bounded) for passwordless
+# sudo before giving up.
+SUDO_WAIT=0
+while ! sudo -n true 2>/dev/null; do
+  if [ "$SUDO_WAIT" -ge 120 ]; then
+    log "ERROR: passwordless sudo unavailable; cannot bind 127.0.0.1:53 for DNS stub" >&2
+    exit 1
+  fi
+  SUDO_WAIT=$((SUDO_WAIT + 1))
+  sleep 0.25
+done
 
 # Host gateway of the container's default route.  Apple's container runtime
 # picks a fresh bridge subnet after a host/runtime restart, so a hardcoded

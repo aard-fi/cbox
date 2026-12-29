@@ -280,7 +280,8 @@ over a normal cbox =socat= relay:
   [ -z "${PI_DNS_RELAY_PORT:-}" ] || "$HOME/.cbox/cbox-dns-start.sh" || exit 1
   #+end_src
   The script finds the box's current default-route gateway (Apple picks a new
-  bridge subnet after runtime restarts; do not hardcode the gateway), starts
+  bridge subnet after runtime restarts; do not hardcode the gateway), waits up
+  to 30s for cbox's post-start sudoers setup (fresh-box race), starts
   =cbox-dns-stub= with passwordless sudo (log at =${CBOX_DNS_LOG:-/tmp/cbox-dns-stub.log}=),
   waits for its readiness probe, and rewrites =/etc/resolv.conf= to
   =nameserver 127.0.0.1= while preserving =search=/=options=.
