@@ -237,15 +237,71 @@ cbox create web --relay 8080:3000        # gateway 8080 -> host 127.0.0.1:3000
 
 Relays are stored in the box config and (re)started with =cbox start=; =cbox stop= stops them.  The host service stays bound to loopback, so it is not exposed on Wi-Fi/LAN; =cbox info BOX= shows relay state.
 
+** Box DNS through the host resolver policy
+
+Apple's network DNS proxy can get wedged or ignore scoped =/etc/resolver=
+domains.  Instead of passing a fixed public =--dns= IP, a box can run a tiny
+local stub on =127.0.0.1:53= and tunnel DNS-over-TCP to a host-side policy proxy
+over a normal cbox =socat= relay:
+
+- Host side: =support/install-cbox-dns.sh= installs =cbox-dns-proxy.py=,
+  =cbox-dns-stub=, =cbox-dns-start.sh=, =pi-repo-entrypoint= and
+  =pi-review-chat.js= into =~/.local/libexec/cbox/= and manages the
+  =fi.aardsoft.cbox-dns= LaunchAgent, which listens on =127.0.0.1:5354= (TCP)
+  and logs to =~/Library/Logs/cbox-dns{,.err}.log=.  Run it from a host-only
+  trusted checkout/artifact (for example =CBOX_SRC=/tmp/cbox-install
+  /tmp/cbox-install/support/install-cbox-dns.sh=), not from a path mounted into
+  a box; the installer refuses box-writable sources/protected overlaps, while
+  allowing a box's read-only runtime mount of =~/.local/libexec/cbox=.
+- Proxy policy: =cbox-dns-proxy.py= reads all =nameserver= lines for each
+  =/etc/resolver/<domain>= file (longest suffix wins, preserving all servers
+  for that suffix) and the non-scoped default resolvers from =scutil --dns=,
+  re-reading config in the background every ~2s while serving the previous
+  config.  Multiple upstreams are raced, preferring a real answer over a fast
+  SERVFAIL/REFUSED; UDP is used upstream with TCP fallback on truncation/failure.
+  It forwards only the host's resolver policy — there is no public fallback.
+  WLAN/network changes take effect without restarting the proxy or boxes.
+- Box side: create/recreate the box with the runtime directory mounted
+  read-only and the DNS relay wired:
+  #+begin_src sh
+  cbox create devbox \
+    --ro ~/.local/libexec/cbox:/home/bwachter/.cbox \
+    --relay 5354:5354 --env PI_DNS_RELAY_PORT=5354 --dns 127.0.0.1
+  #+end_src
+  This is a one-time config change for an existing box: =cbox recreate BOX ...=
+  with the same flags (stops processes, preserves rootfs).  The read-only
+  runtime mount is allowed only for =~/.local/libexec/cbox= (source at or under
+  it, mode =ro=); rw mounts and all other protected/tool roots stay refused.
+- Entrypoints: =pi-repo-entrypoint= calls
+  =/home/bwachter/.cbox/cbox-dns-start.sh= when =PI_DNS_RELAY_PORT= is set (unset
+  = no-op).  Other entrypoints should call the same script before network use,
+  e.g. in =tmux-restore-entrypoint= before restoring tmux:
+  #+begin_src sh
+  [ -z "${PI_DNS_RELAY_PORT:-}" ] || "$HOME/.cbox/cbox-dns-start.sh" || exit 1
+  #+end_src
+  The script finds the box's current default-route gateway (Apple picks a new
+  bridge subnet after runtime restarts; do not hardcode the gateway), starts
+  =cbox-dns-stub= with passwordless sudo (log at =${CBOX_DNS_LOG:-/tmp/cbox-dns-stub.log}=),
+  waits for its readiness probe, and rewrites =/etc/resolv.conf= to
+  =nameserver 127.0.0.1= while preserving =search=/=options=.
+- Verify on the host: =dig +tcp @127.0.0.1 -p 5354 example.com= and one
+  =/etc/resolver= domain (e.g. =dig +tcp @127.0.0.1 -p 5354 wachter.fi=); a
+  nonexistent domain should return NXDOMAIN/SERVFAIL, never a public answer.
+  Inside the box: =getent hosts example.com=, =cat /etc/resolv.conf=.
+- Gateway caveat: the relay is a box→host TCP hop (=socat= on the container
+  gateway); if the container runtime/network is restarted, existing boxes may
+  need a restart to pick a fresh gateway/relay endpoint, but normal WLAN/host
+  resolver changes do not require restarting the proxy or boxes.
+
 ** What cbox refuses to mount by default
 
-No =$HOME=, no ancestors of =$HOME=, no =/=, and no overlap with secret trees (=~/.ssh=, =~/.gnupg=, =~/.aws=, =~/.kube=, =~/.docker=, =~/.config/gcloud=, =~/.netrc=, =~/.git-credentials=, =~/.config/bdrun=, =~/.bdrun=). Whole-home/ancestor mounts and =/= are always refused. Host-executed artifacts and state (=~/.local/libexec/cbox=, =~/.config/cbox=, =~/Library/LaunchAgents=) and host tool directories (=/opt/homebrew=, =/usr/local=, =/usr=, =/bin=, =/sbin=, =/nix=, =/Library/Developer=, =~/.local/bin=, =~/bin=, etc.) are refused even with =--allow-home= because a rw mount there lets a box replace host commands or the binaries the host helpers execute. =--allow-home= only overrides the remaining sensitive home subpaths (e.g. =~/.ssh=). Host env vars are not inherited; only =--env=, group env, and parsed =--env-file= files are passed.
+No =$HOME=, no ancestors of =$HOME=, no =/=, and no overlap with secret trees (=~/.ssh=, =~/.gnupg=, =~/.aws=, =~/.kube=, =~/.docker=, =~/.config/gcloud=, =~/.netrc=, =~/.git-credentials=, =~/.config/bdrun=, =~/.bdrun=). Whole-home/ancestor mounts and =/= are always refused. Host-executed artifacts and state (=~/.local/libexec/cbox=, =~/.config/cbox=, =~/Library/LaunchAgents=) and host tool directories (=/opt/homebrew=, =/usr/local=, =/usr=, =/bin=, =/sbin=, =/nix=, =/Library/Developer=, =~/.local/bin=, =~/bin=, etc.) are refused even with =--allow-home= because a rw mount there lets a box replace host commands or the binaries the host helpers execute. The single exception is a read-only mount whose source is =~/.local/libexec/cbox= (or a path under it), used for the DNS/box runtime (=--ro ~/.local/libexec/cbox:/home/bwachter/.cbox=); rw and ancestor mounts remain refused. =--allow-home= only overrides the remaining sensitive home subpaths (e.g. =~/.ssh=). Host env vars are not inherited; only =--env=, group env, and parsed =--env-file= files are passed.
 
 ** Gotchas
 
 - The default toolbox image has =sudo= (passwordless for your user).  If you pick a minimal image without =sudo= (base =alpine=, =opensuse/tumbleweed=), =apk add= / =zypper install= as your normal user fails; use =cbox enter --root BOX= or build/derive an image with sudo.
 - =cbox reset BOX= throws away the box rootfs and recreates it from the base image, keeping config/mounts.  Useful when a box is wedged.
-- If DNS fails inside a box (=Could not resolve host=) while raw IP connectivity works, Apple's default network DNS proxy is wedged; create the box with =--dns IP= (repeatable), e.g. your host resolver from =scutil --dns= or a public resolver.  Existing boxes need to be recreated with the flag.
+- If DNS fails inside a box (=Could not resolve host=) while raw IP connectivity works, use the host DNS proxy wiring above (=--ro ~/.local/libexec/cbox:/home/bwachter/.cbox --relay 5354:5354 --env PI_DNS_RELAY_PORT=5354 --dns 127.0.0.1= plus the entrypoint =cbox-dns-start.sh= hook).  Plain =--dns IP= (repeatable) remains available as a static fallback.  Existing boxes need a one-time =cbox recreate= to change mounts/relays/env/dns.
 - Some images' =tmux= defaults to =/run/tmux=, which does not exist in a plain container; =cbox= sets =TMUX_TMPDIR=/tmp= (unless the box config overrides it) for both newly created containers and =cbox enter=/=run= sessions.  Re-enter an already-open shell to pick up the env var.
 - =tmux= replaces non-ASCII characters (emoji, curly quotes) with =_= per cell when its server starts without a UTF-8 locale.  =cbox= defaults =LANG= and =LC_CTYPE= to =C.UTF-8= for boxes (unless the box config overrides them), but an already-running tmux server must be restarted to pick up the locale.
 - Don't mount credentials.  If the box needs to push code or call an API on the host's behalf, the intended companion is [[file:../bdrun/README.org][bdrun]]: use =--bdrun= so the keys stay on the host.

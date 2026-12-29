@@ -50,7 +50,7 @@ def _parse_resolver_dir(path: Path):
         domain = entry.name.strip().strip(".").lower()
         if not domain or domain == "~":
             continue
-        nameserver = None
+        nameservers = []
         port = 53
         try:
             lines = entry.read_text(errors="replace").splitlines()
@@ -59,15 +59,17 @@ def _parse_resolver_dir(path: Path):
         for line in lines:
             parts = line.strip().split()
             if len(parts) >= 2 and parts[0] == "nameserver":
-                nameserver = parts[1]
+                ip = parts[1]
+                if ip and ip not in nameservers:
+                    nameservers.append(ip)
             elif len(parts) >= 2 and parts[0] == "port":
                 try:
                     port = int(parts[1])
                 except ValueError:
                     pass
-        if nameserver:
+        for nameserver in nameservers:
             rules.append((domain, nameserver, port))
-    # Longest suffix wins.
+    # Longest suffix wins (all nameservers for that suffix are kept).
     rules.sort(key=lambda r: len(r[0].split(".")), reverse=True)
     return rules
 
@@ -164,24 +166,59 @@ def load_config() -> ResolverConfig:
 class ConfigCache:
     def __init__(self):
         self.lock = threading.Lock()
+        self.initial_lock = threading.Lock()
         self.loaded_at = 0.0
-        self.config = ResolverConfig([], [])
+        self.config = None
         self.signature = None
+        self.refreshing = False
+
+    def _publish(self, config: ResolverConfig) -> None:
+        sig = (tuple(config.default_upstreams),
+               tuple(config.domain_upstreams))
+        with self.lock:
+            self.config = config
+            self.loaded_at = time.monotonic()
+            changed = sig != self.signature
+            self.signature = sig
+            self.refreshing = False
+        if changed:
+            print(f"cbox-dns-proxy: defaults={config.default_upstreams} "
+                  f"domains={config.domain_upstreams}",
+                  flush=True)
+
+    def _refresh(self) -> None:
+        try:
+            self._publish(load_config())
+        except Exception as exc:
+            with self.lock:
+                self.refreshing = False
+            print(f"cbox-dns-proxy: config refresh failed: {exc}",
+                  file=sys.stderr, flush=True)
 
     def get(self) -> ResolverConfig:
-        now = time.monotonic()
         with self.lock:
-            if now - self.loaded_at >= REFRESH_SECONDS:
-                self.config = load_config()
-                self.loaded_at = now
-                sig = (tuple(self.config.default_upstreams),
-                       tuple(self.config.domain_upstreams))
-                if sig != self.signature:
-                    self.signature = sig
-                    print(f"cbox-dns-proxy: defaults={self.config.default_upstreams} "
-                          f"domains={self.config.domain_upstreams}",
-                          flush=True)
-            return self.config
+            cfg = self.config
+            stale = cfg is None or (time.monotonic() - self.loaded_at >= REFRESH_SECONDS)
+            start_refresh = stale and not self.refreshing
+            if start_refresh:
+                self.refreshing = True
+        if cfg is None:
+            # Initial load must complete before we can answer; serialize it.
+            with self.initial_lock:
+                with self.lock:
+                    cfg = self.config
+                    if cfg is not None:
+                        return cfg
+                try:
+                    fresh = load_config()
+                except Exception:
+                    fresh = ResolverConfig([], [])
+                self._publish(fresh)
+                with self.lock:
+                    return self.config
+        if start_refresh:
+            threading.Thread(target=self._refresh, daemon=True).start()
+        return cfg
 
 
 CONFIG = ConfigCache()
@@ -214,9 +251,19 @@ def parse_qname(packet: bytes):
 
 def upstreams_for(qname: str, cfg: ResolverConfig):
     name = qname.rstrip(".").lower()
+    matched_suffix = None
+    matches = []
     for suffix, ip, port in cfg.domain_upstreams:
         if name == suffix or name.endswith("." + suffix):
-            return [(ip, port)]
+            if matched_suffix is None:
+                matched_suffix = suffix
+            elif suffix != matched_suffix:
+                break
+            item = (ip, port)
+            if item not in matches:
+                matches.append(item)
+    if matches:
+        return matches
     return cfg.default_upstreams
 
 
@@ -328,6 +375,11 @@ def _log_no_upstream(qname: str) -> None:
     print(f"no upstream resolver for {qname or '<root>'}", file=sys.stderr, flush=True)
 
 
+def _soft_failure(response: bytes | None) -> bool:
+    """True for SERVFAIL/REFUSED so another upstream can still answer."""
+    return bool(response) and len(response) >= 4 and (response[3] & 0x0F) in (2, 5)
+
+
 def resolve_query(query: bytes) -> bytes | None:
     qname = parse_qname(query)
     if qname is None:
@@ -341,38 +393,32 @@ def resolve_query(query: bytes) -> bytes | None:
         ip, port = upstreams[0]
         response = query_upstream(query, ip, port)
         return response or servfail(query)
-    # Try multiple defaults concurrently and return the first answer, so one
-    # dead resolver cannot consume the whole stub timeout budget. Both waits
-    # share one deadline.
+    # Try multiple upstreams concurrently and return the first non-soft
+    # failure, so one dead resolver cannot consume the whole stub timeout
+    # budget. All waits share one deadline.
     deadline = time.monotonic() + UPSTREAM_TOTAL_TIMEOUT
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(upstreams))
     futures = [pool.submit(query_upstream, query, ip, port) for ip, port in upstreams]
+    soft_response = None
     try:
         remaining = max(0.0, deadline - time.monotonic())
-        done, _ = concurrent.futures.wait(
-            futures, timeout=remaining,
-            return_when=concurrent.futures.FIRST_COMPLETED,
-        )
-        for future in futures:
-            if future in done:
-                try:
-                    response = future.result()
-                except Exception:
-                    response = None
-                if response:
-                    return response
-        remaining = max(0.0, deadline - time.monotonic())
-        if remaining > 0:
+        try:
             for future in concurrent.futures.as_completed(futures, timeout=remaining):
                 try:
                     response = future.result()
                 except Exception:
                     response = None
-                if response:
+                if not response:
+                    continue
+                if not _soft_failure(response):
                     return response
+                if soft_response is None:
+                    soft_response = response
+        except concurrent.futures.TimeoutError:
+            pass
+        return soft_response or servfail(query)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-    return servfail(query)
 
 
 def handle_client(conn: socket.socket):

@@ -158,8 +158,11 @@ if boxes_dir.is_dir():
                         f"checkout to a path not mounted into any box and run "
                         f"the installer there"
                     )
+            mode = mount.get("mode") if isinstance(mount, dict) else None
             for target in protected:
                 if near(mp, target):
+                    if target == dest and mode == "ro" and (mp == dest or dest in mp.parents):
+                        continue
                     sys.exit(
                         f"cbox fd-watch: refusing to install: box {name} "
                         f"mounts protected host path {mp} (overlaps {target})"

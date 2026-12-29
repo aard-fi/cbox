@@ -280,15 +280,29 @@ HOST_PROTECTED = [
 ] + HOST_TOOL_ROOTS
 
 
-def check_protected_host_path(raw: str) -> None:
+def check_protected_host_path(raw: str, mode: str = "rw") -> None:
     p = Path(raw).expanduser().resolve()
+    home = Path.home().resolve()
+    if p == Path("/") or p == home or p in home.parents:
+        die(f"refusing to mount home or an ancestor of home: {p} (always refused; --allow-home only overrides remaining sensitive home subpaths)")
+    runtime_ro = (Path.home() / ".local/libexec/cbox").resolve()
     for s in HOST_PROTECTED:
         s = s.resolve()
         if _near(p, s):
+            # The host runtime directory may be mounted read-only into boxes
+            # (e.g. source ~/.local/libexec/cbox -> /home/<user>/.cbox) so box
+            # entrypoints can use cbox-dns-stub/cbox-dns-start.sh.  Never allow
+            # rw or an ancestor of the runtime directory.
+            if (
+                mode == "ro"
+                and s == runtime_ro
+                and (p == runtime_ro or runtime_ro in p.parents)
+            ):
+                continue
             die(f"refusing to mount protected host path or its container: {p} (conflicts with {s})")
 
 
-def check_mount_source(raw: str, allow_home: bool = False) -> Path:
+def check_mount_source(raw: str, allow_home: bool = False, mode: str = "rw") -> Path:
     p = Path(raw).expanduser().resolve()
     if not p.exists():
         die(f"mount source does not exist: {p}")
@@ -297,7 +311,7 @@ def check_mount_source(raw: str, allow_home: bool = False) -> Path:
         die("refusing to mount / (be explicit)")
     if p == home or p in home.parents:
         die(f"refusing to mount home or an ancestor of home: {p} (always refused; --allow-home only overrides remaining sensitive home subpaths)")
-    check_protected_host_path(str(p))
+    check_protected_host_path(str(p), mode=mode)
     if not allow_home:
         for s in SENSITIVE:
             s = s.resolve()
@@ -308,7 +322,7 @@ def check_mount_source(raw: str, allow_home: bool = False) -> Path:
 
 def parse_mount(arg: str, mode: str, allow_home: bool = False) -> dict:
     host_part, sep, dest_part = arg.partition(":")
-    src = check_mount_source(host_part, allow_home=allow_home)
+    src = check_mount_source(host_part, allow_home=allow_home, mode=mode)
     if sep and dest_part:
         if not dest_part.startswith("/"):
             die(f"mount target must be absolute: {arg!r}")
@@ -366,7 +380,8 @@ def validate_mounts(mounts: list[dict]) -> None:
     for m in mounts:
         src = m.get("from") if isinstance(m, dict) else None
         if isinstance(src, str):
-            check_protected_host_path(src)
+            mode = m.get("mode") if isinstance(m, dict) else None
+            check_protected_host_path(src, mode="ro" if mode == "ro" else "rw")
         if m["to"] in seen:
             if seen[m["to"]] != m["mode"]:
                 die(f"conflicting mount modes for {m['to']}")

@@ -84,7 +84,7 @@ if [ -f "$SRC/support/cbox-dns-proxy.py" ]; then
 fi
 DEST="$HOME/.local/libexec/cbox"
 PLIST="$HOME/Library/LaunchAgents/fi.aardsoft.cbox-dns.plist"
-for f in cbox-dns-proxy.py cbox-dns-stub pi-repo-entrypoint pi-review-chat.js; do
+for f in cbox-dns-proxy.py cbox-dns-stub cbox-dns-start.sh pi-repo-entrypoint pi-review-chat.js; do
   [ -f "$SRC/$f" ] || fail "missing $SRC/$f"
 done
 SRC=$(CDPATH= cd -P -- "$SRC" && pwd) || fail "cannot resolve SRC: $SRC"
@@ -157,8 +157,11 @@ if boxes_dir.is_dir():
                         f"checkout to a path not mounted into any box and run "
                         f"the installer there"
                     )
+            mode = mount.get("mode") if isinstance(mount, dict) else None
             for target in protected:
                 if near(mp, target):
+                    if target == dest and mode == "ro" and (mp == dest or dest in mp.parents):
+                        continue
                     sys.exit(
                         f"cbox dns: refusing to install: box {name} "
                         f"mounts protected host path {mp} (overlaps {target})"
@@ -170,6 +173,7 @@ PY
 mkdir -p "$DEST" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 install -m 755 "$SRC/cbox-dns-proxy.py" "$DEST/cbox-dns-proxy.py"
 install -m 755 "$SRC/cbox-dns-stub" "$DEST/cbox-dns-stub"
+install -m 755 "$SRC/cbox-dns-start.sh" "$DEST/cbox-dns-start.sh"
 install -m 755 "$SRC/pi-repo-entrypoint" "$DEST/pi-repo-entrypoint"
 install -m 644 "$SRC/pi-review-chat.js" "$DEST/pi-review-chat.js"
 # Generate the LaunchAgent with the resolved trusted interpreter, destination,

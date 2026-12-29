@@ -100,56 +100,15 @@ else
 fi
 
 # --- DNS: optional local stub on 127.0.0.1:53 forwarding over TCP through a
-# cbox relay to the host-side policy proxy (cbox-dns-proxy.py).  Must start
-# before pi install / any network use.
-PI_DNS_RELAY_PORT="${PI_DNS_RELAY_PORT:-}"
-if [ -n "$PI_DNS_RELAY_PORT" ]; then
-  DNS_STUB=/home/bwachter/.cbox/cbox-dns-stub
-  if [ ! -x "$DNS_STUB" ]; then
-    log "ERROR: PI_DNS_RELAY_PORT=$PI_DNS_RELAY_PORT but $DNS_STUB is missing"
+# cbox relay to the host-side policy proxy (cbox-dns-proxy.py).  The reusable
+# start script lives beside the mounted runtime (/home/bwachter/.cbox).
+if [ -n "${PI_DNS_RELAY_PORT:-}" ]; then
+  DNS_START=/home/bwachter/.cbox/cbox-dns-start.sh
+  if [ ! -x "$DNS_START" ]; then
+    log "ERROR: PI_DNS_RELAY_PORT=$PI_DNS_RELAY_PORT but $DNS_START is missing"
     exit 1
   fi
-  if ! sudo -n true 2>/dev/null; then
-    log "ERROR: passwordless sudo unavailable; cannot bind 127.0.0.1:53 for DNS stub"
-    exit 1
-  fi
-  dns_stub_supervisor() {
-    while :; do
-      sudo -n "$DNS_STUB" \
-        --gateway "$HOST_GATEWAY" --port "$PI_DNS_RELAY_PORT" \
-        --listen 127.0.0.1 --listen-port 53 >>"$STATE/dns-stub.log" 2>&1
-      sleep 1
-    done
-  }
-  dns_stub_supervisor &
-  DNS_READY=0
-  DNS_WAIT=0
-  while [ "$DNS_WAIT" -lt 10 ]; do
-    if "$DNS_STUB" --probe --listen 127.0.0.1 --listen-port 53 >/dev/null 2>&1; then
-      DNS_READY=1
-      break
-    fi
-    DNS_WAIT=$((DNS_WAIT + 1))
-    sleep 0.2
-  done
-  if [ "$DNS_READY" -ne 1 ]; then
-    log "ERROR: DNS stub failed readiness probe; see $STATE/dns-stub.log"
-    exit 1
-  fi
-  # Replace nameserver lines in place (tee keeps the inode in case the runtime
-  # bind-mounts resolv.conf), preserving search/options.
-  RESOLV_TMP=$(mktemp /tmp/cbox-resolv.XXXXXX 2>/dev/null || echo /tmp/cbox-resolv.$$)
-  {
-    printf 'nameserver 127.0.0.1\n'
-    if [ -r /etc/resolv.conf ]; then
-      grep -Ev '^[[:space:]]*nameserver[[:space:]]' /etc/resolv.conf || true
-    fi
-  } > "$RESOLV_TMP"
-  if ! cat "$RESOLV_TMP" | sudo -n tee /etc/resolv.conf >/dev/null 2>&1; then
-    log "WARN: could not rewrite /etc/resolv.conf (pass --dns 127.0.0.1 at create)"
-  fi
-  rm -f "$RESOLV_TMP"
-  log "started DNS stub 127.0.0.1:53 -> $HOST_GATEWAY:$PI_DNS_RELAY_PORT (tcp)"
+  CBOX_DNS_LOG="$STATE/dns-stub.log" CBOX_DNS_GATEWAY="$HOST_GATEWAY" "$DNS_START" || exit 1
 fi
 
 # --- ensure a real in-box node/npm. cbox's --bdrun-allow node/npm wrappers
