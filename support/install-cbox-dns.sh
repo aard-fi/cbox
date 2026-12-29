@@ -89,7 +89,7 @@ for f in cbox-dns-proxy.py cbox-dns-stub cbox-dns-start.sh pi-repo-entrypoint pi
 done
 SRC=$(CDPATH= cd -P -- "$SRC" && pwd) || fail "cannot resolve SRC: $SRC"
 
-CFG_ROOT=$("$PYTHON" -I - "$HOME" "$SRC" "$SCRIPT_DIR" "$DEST" \
+"$PYTHON" -I - "$HOME" "$SRC" "$SCRIPT_DIR" "$DEST" \
   "$HOME/.config/cbox" "$HOME/Library/LaunchAgents" "$PYTHON" <<'PY'
 import json
 import os
@@ -107,13 +107,17 @@ protected = [dest, launch_agents, python_path]
 
 cfg_env = os.environ.get("CBOX_CONFIG_DIR")
 if cfg_env:
-    cfg_root = Path(cfg_env).expanduser().resolve()
+    roots = [Path(cfg_env).expanduser().resolve()]
 else:
+    roots = [default_cfg.resolve()]
     xdg = os.environ.get("XDG_CONFIG_HOME")
-    cfg_root = (Path(xdg).expanduser() if xdg else default_cfg.parent) / "cbox"
-cfg_root = cfg_root.resolve()
-if cfg_root not in protected:
-    protected.append(cfg_root)
+    if xdg:
+        xdg_root = (Path(xdg).expanduser() / "cbox").resolve()
+        if xdg_root not in roots:
+            roots.append(xdg_root)
+for root in roots:
+    if root not in protected:
+        protected.append(root)
 
 tool_roots = [
     "/opt/homebrew", "/usr/local", "/opt/local", "/usr", "/bin", "/sbin",
@@ -136,8 +140,14 @@ def near(a: Path, b: Path) -> bool:
     return a == b or a in b.parents or b in a.parents
 
 
-boxes_dir = cfg_root / "boxes"
-if boxes_dir.is_dir():
+boxes_dirs = [root / "boxes" for root in roots if (root / "boxes").is_dir()]
+if not boxes_dirs:
+    tried = ", ".join(str(root / "boxes") for root in roots)
+    sys.exit(
+        f"cbox dns: no cbox boxes directory found (tried: {tried}); "
+        f"refusing to skip box mount guard"
+    )
+for boxes_dir in boxes_dirs:
     for path in sorted(boxes_dir.glob("*.json")):
         try:
             cfg = json.loads(path.read_text())
@@ -166,9 +176,7 @@ if boxes_dir.is_dir():
                         f"cbox dns: refusing to install: box {name} "
                         f"mounts protected host path {mp} (overlaps {target})"
                     )
-print(cfg_root)
 PY
-)
 
 mkdir -p "$DEST" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 install -m 755 "$SRC/cbox-dns-proxy.py" "$DEST/cbox-dns-proxy.py"
@@ -178,14 +186,14 @@ install -m 755 "$SRC/pi-repo-entrypoint" "$DEST/pi-repo-entrypoint"
 install -m 644 "$SRC/pi-review-chat.js" "$DEST/pi-review-chat.js"
 # Generate the LaunchAgent with the resolved trusted interpreter, destination,
 # home and a trusted PATH (do not install a plist with hardcoded user paths).
-"$PYTHON" -I - "$PLIST" "$PYTHON" "$DEST" "$HOME" "$CFG_ROOT" <<'PY'
+"$PYTHON" -I - "$PLIST" "$PYTHON" "$DEST" "$HOME" <<'PY'
 import os
 import plistlib
 import sys
 import tempfile
 from pathlib import Path
 
-plist_path, python, dest, home, cfg_root = sys.argv[1:6]
+plist_path, python, dest, home = sys.argv[1:5]
 env_path = (
     "/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin:"
     f"{home}/.local/bin:{home}/bin"
@@ -206,7 +214,6 @@ data = {
     "EnvironmentVariables": {
         "HOME": home,
         "PATH": env_path,
-        "CBOX_CONFIG_DIR": cfg_root,
     },
     "StandardOutPath": f"{home}/Library/Logs/cbox-dns.log",
     "StandardErrorPath": f"{home}/Library/Logs/cbox-dns.err.log",

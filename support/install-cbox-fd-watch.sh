@@ -109,12 +109,36 @@ protected = [dest, launch_agents, python_path]
 cfg_env = os.environ.get("CBOX_CONFIG_DIR")
 if cfg_env:
     cfg_root = Path(cfg_env).expanduser().resolve()
+    if not (cfg_root / "boxes").is_dir():
+        sys.exit(
+            f"cbox fd-watch: boxes dir not found for CBOX_CONFIG_DIR={cfg_root} "
+            f"({cfg_root / 'boxes'}); refusing to skip box mount guard"
+        )
+    roots = [cfg_root]
 else:
+    roots = [default_cfg.resolve()]
     xdg = os.environ.get("XDG_CONFIG_HOME")
-    cfg_root = (Path(xdg).expanduser() if xdg else default_cfg.parent) / "cbox"
-cfg_root = cfg_root.resolve()
-if cfg_root not in protected:
-    protected.append(cfg_root)
+    if xdg:
+        xdg_root = (Path(xdg).expanduser() / "cbox").resolve()
+        if xdg_root not in roots:
+            roots.append(xdg_root)
+    candidates = [root for root in roots if (root / "boxes").is_dir()]
+    if not candidates:
+        tried = ", ".join(str(root / "boxes") for root in roots)
+        sys.exit(
+            f"cbox fd-watch: no cbox boxes directory found (tried: {tried}); "
+            f"set CBOX_CONFIG_DIR or create boxes dir; refusing to skip box mount guard"
+        )
+    if len(candidates) > 1:
+        found = ", ".join(str(root) for root in candidates)
+        sys.exit(
+            f"cbox fd-watch: ambiguous cbox config dirs with boxes: {found}; "
+            f"set CBOX_CONFIG_DIR explicitly"
+        )
+    cfg_root = candidates[0]
+for root in roots:
+    if root not in protected:
+        protected.append(root)
 
 tool_roots = [
     "/opt/homebrew", "/usr/local", "/opt/local", "/usr", "/bin", "/sbin",

@@ -252,7 +252,10 @@ over a normal cbox =socat= relay:
   trusted checkout/artifact (for example =CBOX_SRC=/tmp/cbox-install
   /tmp/cbox-install/support/install-cbox-dns.sh=), not from a path mounted into
   a box; the installer refuses box-writable sources/protected overlaps, while
-  allowing a box's read-only runtime mount of =~/.local/libexec/cbox=.
+  allowing a box's read-only runtime mount of =~/.local/libexec/cbox=.  It scans
+  every existing boxes root (=~/.config/cbox= plus =XDG_CONFIG_HOME/cbox= when
+  set) and fails rather than skipping the mount guard if no boxes directory is
+  found; set =CBOX_CONFIG_DIR= to choose one explicitly.
 - Proxy policy: =cbox-dns-proxy.py= reads all =nameserver= lines for each
   =/etc/resolver/<domain>= file (longest suffix wins, preserving all servers
   for that suffix) and the non-scoped default resolvers from =scutil --dns=,
